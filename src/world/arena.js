@@ -15,6 +15,10 @@
 import * as THREE from 'three';
 import { disposeObject3D } from '../core/utils.js';
 
+function MATS_RUBBER_FALLBACK(MATS) {
+    return MATS.rubber || new THREE.MeshStandardMaterial({ color: 0x0d0f11, roughness: 0.95 });
+}
+
 function makeAABB(cx, cz, hx, hz, minY, maxY) {
     return { minX: cx - hx, maxX: cx + hx, minZ: cz - hz, maxZ: cz + hz, minY, maxY };
 }
@@ -39,6 +43,9 @@ export const World = {
     ramps: [],
     mapMeshes: [],
     shopZones: [],
+    crates: [],
+    lights: [],
+    contactBlobs: [],
     barrels: [],
     awnings: [],
     props: [],
@@ -54,6 +61,9 @@ export const World = {
         this.ramps.length = 0;
         this.mapMeshes.length = 0;
         this.shopZones.length = 0;
+        this.crates.length = 0;
+        this.lights.length = 0;
+        this.contactBlobs.length = 0;
         this.barrels.length = 0;
         this.awnings.length = 0;
         this.props.length = 0;
@@ -68,6 +78,7 @@ export const World = {
         this._buildCover();
         this._buildTowers();
         this._buildAwningsAndRays();
+        this._buildStoryProps();
         this._buildMesas();
         this._buildShopZones();
         this.spawnBarrels();
@@ -249,10 +260,13 @@ export const World = {
         this.addSandbags(0, 21, -0.18);
         this.addSandbags(-20, 6, Math.PI / 2.4);
         this.addSandbags(20, -6, -Math.PI / 2.4);
-        // Wooden supply crates (become destructible in Phase 2).
-        this.addRotatedBox(0, 0, 14, 2.4, 2.2, 2.4, 0.12, this.MATS.crate, 'wood');
-        this.addRotatedBox(-3, 0, -7, 2.2, 2.0, 2.2, -0.22, this.MATS.crate, 'wood');
-        this.addRotatedBox(6, 0, 22, 1.6, 1.4, 1.6, 0.4, this.MATS.crate, 'wood');
+        // Wooden supply crates — destructible cover with replaceable colliders.
+        this.addDestructibleCrate(0, 0, 14, 2.4, 2.2, 2.4, 0.12);
+        this.addDestructibleCrate(-3, 0, -7, 2.2, 2.0, 2.2, -0.22);
+        this.addDestructibleCrate(6, 0, 22, 1.6, 1.4, 1.6, 0.4);
+        this.addDestructibleCrate(-8.5, 0, 22, 1.8, 1.8, 1.8, -0.3);
+        this.addDestructibleCrate(9.5, 0, -12, 2.0, 1.9, 2.0, 0.25);
+        this.addDestructibleCrate(-12, 0, -12, 1.5, 1.5, 1.5, 0.6);
     },
 
     _buildTowers() {
@@ -349,6 +363,397 @@ export const World = {
         };
         makeZone(0, -35, 0x06b6d4, 'CT');
         makeZone(0, 35, 0xf59e0b, 'T');
+    },
+
+    /* ------------------------------------------------------------- */
+    /* Destructible wooden crates                                    */
+    /* ------------------------------------------------------------- */
+    addDestructibleCrate(x, y, z, w, h, d, rotY = 0) {
+        const group = new THREE.Group();
+        group.position.set(x, y + h / 2, z);
+        group.rotation.y = rotY;
+
+        const bodyGeo = new THREE.BoxGeometry(w, h, d);
+        const body = new THREE.Mesh(bodyGeo, this.MATS.crate);
+        body.castShadow = true;
+        body.receiveShadow = true;
+        group.add(body);
+
+        // plank / bracket detailing for readability
+        const bracketMat = this.MATS.paintedMetal;
+        const bracketGeo = new THREE.BoxGeometry(w * 0.14, h * 1.02, d * 1.02);
+        for (const sx of [-1, 1]) {
+            const b = new THREE.Mesh(bracketGeo, bracketMat);
+            b.position.x = sx * (w / 2 - w * 0.07);
+            b.castShadow = true;
+            group.add(b);
+        }
+        const stripeGeo = new THREE.BoxGeometry(w * 1.01, h * 0.06, d * 1.01);
+        const stripe = new THREE.Mesh(stripeGeo, this.MATS.paintStripe);
+        stripe.position.y = h * 0.28;
+        group.add(stripe);
+
+        this.scene.add(group);
+        this._owned.push(group);
+
+        const collider = makeOBB(x, z, w / 2, d / 2, y, y + h, rotY);
+        this.obbs.push(collider);
+
+        const crate = {
+            group, body, collider, hp: 120, maxHp: 120, broken: false,
+            geos: [bodyGeo, bracketGeo, stripeGeo],
+            center: new THREE.Vector3(x, y + h / 2, z),
+            size: { w, h, d }, rotY
+        };
+        for (const child of group.children) {
+            child.userData.crate = crate;
+            child.userData.surface = 'wood';
+            child.userData.isMap = true;
+            this.mapMeshes.push(child);
+        }
+        this.crates.push(crate);
+        // contact shadow so crates read as grounded even without shadow maps
+        this.contactBlob(x, z, Math.max(w, d) * 0.72, 0.5);
+        return crate;
+    },
+
+    /** Apply damage to a crate; returns true when it shatters. */
+    damageCrate(crate, dmg) {
+        if (!crate || crate.broken) return false;
+        crate.hp -= dmg;
+        if (crate.hp > 0) return false;
+
+        crate.broken = true;
+        // remove collider
+        const ci = this.obbs.indexOf(crate.collider);
+        if (ci >= 0) this.obbs.splice(ci, 1);
+        // remove raycast targets
+        for (const child of crate.group.children) {
+            const mi = this.mapMeshes.indexOf(child);
+            if (mi >= 0) this.mapMeshes.splice(mi, 1);
+        }
+        this.scene.remove(crate.group);
+        for (const g of crate.geos || []) g.dispose();
+        crate.body = null;
+        const gi = this._owned.indexOf(crate.group);
+        if (gi >= 0) this._owned.splice(gi, 1);
+        return true;
+    },
+
+    /** Contact shadow blob under a prop/character (shared texture). */
+    contactBlob(x, z, radius = 0.8, opacity = 0.45) {
+        if (!this._blobTex) {
+            const c = document.createElement('canvas');
+            c.width = c.height = 64;
+            const ctx = c.getContext('2d');
+            const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 31);
+            g.addColorStop(0, 'rgba(0,0,0,0.8)');
+            g.addColorStop(0.5, 'rgba(0,0,0,0.35)');
+            g.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = g;
+            ctx.fillRect(0, 0, 64, 64);
+            this._blobTex = new THREE.CanvasTexture(c);
+        }
+        if (!this._blobMat) {
+            this._blobMat = new THREE.MeshBasicMaterial({
+                map: this._blobTex, transparent: true, depthWrite: false, color: 0x000000
+            });
+        }
+        const mat = this._blobMat.clone();
+        mat.opacity = opacity;
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(radius * 2, radius * 2), mat);
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.position.set(x, 0.012, z);
+        mesh.renderOrder = 1;
+        this.scene.add(mesh);
+        this._owned.push(mesh);
+        this.contactBlobs.push(mesh);
+        return mesh;
+    },
+
+    /* ------------------------------------------------------------- */
+    /* Environmental storytelling props                              */
+    /* ------------------------------------------------------------- */
+    _buildStoryProps() {
+        this._buildSigns();
+        this._buildTireStacks();
+        this._buildBarriers();
+        this._buildCables();
+        this._buildLamps();
+        this._buildRubble();
+        this._buildGroundMarkings();
+        this._buildPallets();
+    },
+
+    _signTexture(lines, accent) {
+        const c = document.createElement('canvas');
+        c.width = 256;
+        c.height = 128;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#f5c518';
+        ctx.fillRect(0, 0, 256, 128);
+        ctx.fillStyle = '#111';
+        ctx.fillRect(6, 6, 244, 116);
+        ctx.fillStyle = accent;
+        ctx.fillRect(12, 12, 232, 104);
+        ctx.fillStyle = '#0b0e12';
+        ctx.font = 'bold 34px Vazirmatn, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lines[0], 128, 48);
+        ctx.font = 'bold 16px monospace';
+        ctx.fillText(lines[1], 128, 86);
+        // grime
+        for (let i = 0; i < 90; i++) {
+            ctx.fillStyle = `rgba(30,22,10,${Math.random() * 0.25})`;
+            ctx.fillRect(Math.random() * 256, Math.random() * 128, 4, 4);
+        }
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = 8;
+        return tex;
+    },
+
+    _buildSigns() {
+        const defs = [
+            { x: -18, z: 26, ry: 0.3, t: ['منطقه ممنوعه', 'RESTRICTED AREA'], c: '#e2e8f0' },
+            { x: 20, z: -26, ry: -0.5, t: ['خطر ایست', 'STOP / LIVE FIRE'], c: '#fca5a5' },
+            { x: 27, z: 9, ry: -1.2, t: ['اسکله شماره ۹', 'DOCK 09'], c: '#a5b4fc' }
+        ];
+        for (const d of defs) {
+            const tex = this._signTexture(d.t, d.c);
+            const signMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85, metalness: 0.1 });
+            const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 0.8), signMat);
+            sign.position.set(d.x, 1.5, d.z);
+            sign.rotation.y = d.ry;
+            sign.castShadow = false;
+            this.scene.add(sign);
+            this._owned.push(sign);
+            this.mapMeshes.push(sign);
+            sign.userData.isMap = true;
+            sign.userData.surface = 'metal';
+
+            const frame = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.9, 0.06), this.MATS.paintedMetal);
+            frame.position.set(d.x, 1.5, d.z);
+            frame.rotation.y = d.ry;
+            frame.translateZ(0.04);
+            frame.castShadow = true;
+            this.scene.add(frame);
+            this._owned.push(frame);
+            this.mapMeshes.push(frame);
+            frame.userData.isMap = true;
+            frame.userData.surface = 'metal';
+
+            // posts
+            for (const off of [-0.7, 0.7]) {
+                const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 1.5, 6), this.MATS.paintedMetal);
+                post.position.set(d.x + Math.cos(d.ry) * off, 0.75, d.z - Math.sin(d.ry) * off);
+                post.castShadow = true;
+                this.scene.add(post);
+                this._owned.push(post);
+            }
+        }
+    },
+
+    _buildTireStacks() {
+        const tireGeo = new THREE.TorusGeometry(0.42, 0.16, 8, 14);
+        tireGeo.rotateX(Math.PI / 2);
+        const positions = [
+            { x: -22, z: 8, n: 4 }, { x: -22.6, z: 9.1, n: 3 }, { x: 22, z: -8, n: 4 },
+            { x: 22.6, z: -9.1, n: 3 }, { x: 12, z: 26, n: 3 }
+        ];
+        let total = 0;
+        for (const p of positions) total += p.n;
+        const inst = new THREE.InstancedMesh(tireGeo, MATS_RUBBER_FALLBACK(this.MATS), total);
+        inst.castShadow = true;
+        inst.receiveShadow = true;
+        const m = new THREE.Matrix4();
+        const q = new THREE.Quaternion();
+        let idx = 0;
+        for (const p of positions) {
+            for (let i = 0; i < p.n; i++) {
+                const jitter = (Math.random() - 0.5) * 0.06;
+                m.compose(
+                    new THREE.Vector3(p.x + jitter, 0.16 + i * 0.3, p.z + jitter),
+                    q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.random() * Math.PI),
+                    new THREE.Vector3(1, 1, 1)
+                );
+                inst.setMatrixAt(idx++, m);
+            }
+            this.obbs.push(makeOBB(p.x, p.z, 0.55, 0.55, 0, 0.16 + p.n * 0.3, 0));
+            this.contactBlob(p.x, p.z, 0.85, 0.4);
+        }
+        inst.instanceMatrix.needsUpdate = true;
+        this.scene.add(inst);
+        this._owned.push(inst);
+    },
+
+    _buildBarriers() {
+        const spots = [
+            { x: -6, z: -14, ry: 0.15 }, { x: 7, z: 16, ry: -0.2 },
+            { x: -19, z: -2, ry: 1.35 }, { x: 19, z: 3, ry: -1.4 }
+        ];
+        for (const sp of spots) {
+            const h = 1.1;
+            const mesh = new THREE.Mesh(new THREE.BoxGeometry(2.6, h, 0.62), this.MATS.concrete);
+            mesh.position.set(sp.x, h / 2, sp.z);
+            mesh.rotation.y = sp.ry;
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            mesh.userData.isMap = true;
+            mesh.userData.surface = 'concrete';
+            this.scene.add(mesh);
+            this._owned.push(mesh);
+            this.mapMeshes.push(mesh);
+            this.obbs.push(makeOBB(sp.x, sp.z, 1.3, 0.31, 0, h, sp.ry));
+            // hazard stripe
+            const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.62, 0.16, 0.64), this.MATS.paintStripe);
+            stripe.position.set(sp.x, h * 0.72, sp.z);
+            stripe.rotation.y = sp.ry;
+            this.scene.add(stripe);
+            this._owned.push(stripe);
+            this.contactBlob(sp.x, sp.z, 1.2, 0.35);
+        }
+    },
+
+    _buildCables() {
+        const defs = [
+            [[-33, 8.4, -33], [-16, 6.6, -18], [-5, 8.2, -30], [8, 7.4, -34]],
+            [[33, 8.6, 33], [18, 6.8, 20], [4, 8.0, 31], [-9, 7.2, 34]],
+            [[-33, 9.2, 33], [-14, 7.0, 18], [2, 8.8, 28], [16, 7.6, 34]]
+        ];
+        for (const pts of defs) {
+            const curve = new THREE.CatmullRomCurve3(pts.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
+            const geo = new THREE.TubeGeometry(curve, 24, 0.035, 5, false);
+            const mesh = new THREE.Mesh(geo, this.MATS.cable);
+            mesh.castShadow = false;
+            this.scene.add(mesh);
+            this._owned.push(mesh);
+        }
+    },
+
+    _buildLamps() {
+        // Only the first two fixtures carry a real point light (perf budget);
+        // the rest read as lit lamps through their emissive lens.
+        const spots = [[-20, -30, true], [20, 30, true], [-30, 20, false], [30, -20, false]];
+        for (const [x, z, lit] of spots) {
+            const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.11, 6.2, 7), this.MATS.gunmetal);
+            pole.position.set(x, 3.1, z);
+            pole.castShadow = true;
+            this.scene.add(pole);
+            this._owned.push(pole);
+
+            const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 1.1, 6), this.MATS.gunmetal);
+            arm.rotation.z = Math.PI / 2;
+            arm.position.set(x + 0.55, 6.15, z);
+            this.scene.add(arm);
+            this._owned.push(arm);
+
+            const head = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.16, 0.3), this.MATS.gunmetal);
+            head.position.set(x + 1.05, 6.05, z);
+            this.scene.add(head);
+            this._owned.push(head);
+
+            const lens = new THREE.Mesh(new THREE.PlaneGeometry(0.44, 0.24), this.MATS.lampWarm);
+            lens.rotation.x = Math.PI / 2;
+            lens.position.set(x + 1.05, 5.96, z);
+            this.scene.add(lens);
+            this._owned.push(lens);
+
+            if (lit) {
+                const light = new THREE.PointLight(0xffcf8a, 16, 16, 1.8);
+                light.position.set(x + 1.05, 5.8, z);
+                light.castShadow = false;
+                this.scene.add(light);
+                this._owned.push(light);
+                this.lights.push(light);
+            }
+        }
+    },
+
+    _buildRubble() {
+        const geo = new THREE.IcosahedronGeometry(0.22, 0);
+        const count = 40;
+        const inst = new THREE.InstancedMesh(geo, this.MATS.concrete, count);
+        inst.castShadow = true;
+        const m = new THREE.Matrix4();
+        const q = new THREE.Quaternion();
+        const s = new THREE.Vector3();
+        for (let i = 0; i < count; i++) {
+            const angle = Math.random() * Math.PI * 2;
+            const dist = 12 + Math.random() * 28;
+            const x = Math.cos(angle) * dist;
+            const z = Math.sin(angle) * dist;
+            s.set(0.6 + Math.random() * 1.4, 0.4 + Math.random(), 0.6 + Math.random() * 1.4);
+            m.compose(
+                new THREE.Vector3(x, 0.05, z),
+                q.setFromEuler(new THREE.Euler(Math.random(), Math.random(), Math.random())),
+                s
+            );
+            inst.setMatrixAt(i, m);
+        }
+        inst.instanceMatrix.needsUpdate = true;
+        this.scene.add(inst);
+        this._owned.push(inst);
+    },
+
+    _buildGroundMarkings() {
+        const c = document.createElement('canvas');
+        c.width = 512;
+        c.height = 512;
+        const ctx = c.getContext('2d');
+        ctx.clearRect(0, 0, 512, 512);
+        ctx.strokeStyle = 'rgba(240,230,200,0.55)';
+        ctx.lineWidth = 10;
+        if (ctx.setLineDash) ctx.setLineDash([46, 30]);
+        ctx.beginPath();
+        ctx.arc(256, 256, 210, 0, Math.PI * 1.7);
+        ctx.stroke();
+        if (ctx.setLineDash) ctx.setLineDash([]);
+        // arrow
+        ctx.fillStyle = 'rgba(240,230,200,0.5)';
+        ctx.beginPath();
+        ctx.moveTo(256, 120);
+        ctx.lineTo(300, 190);
+        ctx.lineTo(212, 190);
+        ctx.closePath();
+        ctx.fill();
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = 8;
+        const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.5, depthWrite: false });
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(76, 76), mat);
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.position.y = 0.011;
+        mesh.renderOrder = 1;
+        this.scene.add(mesh);
+        this._owned.push(mesh);
+    },
+
+    _buildPallets() {
+        const spots = [[-18, 12, 0.3], [18, -12, -0.4], [4, -20, 0.9]];
+        const plankGeo = new THREE.BoxGeometry(1.1, 0.06, 0.16);
+        for (const [x, z, ry] of spots) {
+            const g = new THREE.Group();
+            g.position.set(x, 0, z);
+            g.rotation.y = ry;
+            for (let i = 0; i < 4; i++) {
+                const plank = new THREE.Mesh(plankGeo, this.MATS.crate);
+                plank.position.set(0, 0.12, -0.45 + i * 0.3);
+                plank.castShadow = true;
+                plank.receiveShadow = true;
+                g.add(plank);
+            }
+            for (const off of [-0.45, 0, 0.45]) {
+                const rail = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.1, 0.1), this.MATS.crate);
+                rail.position.set(0, 0.05, off);
+                rail.castShadow = true;
+                g.add(rail);
+            }
+            this.scene.add(g);
+            this._owned.push(g);
+            this.contactBlob(x, z, 0.8, 0.32);
+        }
     },
 
     spawnBarrels() {
@@ -623,8 +1028,13 @@ export const World = {
         this.obbs.length = 0;
         this.ramps.length = 0;
         this.shopZones.length = 0;
+        this.crates.length = 0;
+        this.lights.length = 0;
+        this.contactBlobs.length = 0;
         this.barrels.length = 0;
         this.awnings.length = 0;
+        if (this._blobMat) { this._blobMat.dispose(); this._blobMat = null; }
+        if (this._blobTex) { this._blobTex.dispose(); this._blobTex = null; }
         this.dust = null;
         this.radarDish = null;
         this.beaconLight = null;

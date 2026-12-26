@@ -19,6 +19,8 @@ const CASING_COUNT = 40;
 const DECAL_COUNT = 96;
 const PARTICLE_COUNT = 320;
 const DMG_NUMBER_COUNT = 28;
+const SMOKE_COUNT = 56;
+const SHOCK_COUNT = 8;
 
 export const Pools = {
     scene: null,
@@ -35,6 +37,11 @@ export const Pools = {
     _decalIndex: 0,
     _particles: [],
     _particleIndex: 0,
+    _smoke: [],
+    _smokeIndex: 0,
+    _smokeTex: null,
+    _shock: [],
+    _shockIndex: 0,
     _particleMats: new Map(),
     _dmg: [],
     _dmgIndex: 0,
@@ -106,6 +113,47 @@ export const Pools = {
                 gravity: 16, drag: 0, active: false, shrink: true, baseScale: 1
             });
         }
+
+        // ---- Smoke wisps (billboarded, soft radial sprite) -----------
+        {
+            const c = document.createElement('canvas');
+            c.width = c.height = 64;
+            const cx = c.getContext('2d');
+            const grad = cx.createRadialGradient(32, 32, 2, 32, 32, 31);
+            grad.addColorStop(0, 'rgba(255,255,255,0.95)');
+            grad.addColorStop(0.45, 'rgba(220,220,220,0.45)');
+            grad.addColorStop(1, 'rgba(200,200,200,0)');
+            cx.fillStyle = grad;
+            cx.fillRect(0, 0, 64, 64);
+            this._smokeTex = new THREE.CanvasTexture(c);
+            this._smokeTex.colorSpace = THREE.SRGBColorSpace;
+        }
+        for (let i = 0; i < SMOKE_COUNT; i++) {
+            const mat = new THREE.SpriteMaterial({
+                map: this._smokeTex, transparent: true, depthWrite: false, opacity: 0,
+                color: 0xd9d5cd, blending: THREE.NormalBlending
+            });
+            const sp = new THREE.Sprite(mat);
+            sp.visible = false;
+            sp.renderOrder = 4;
+            scene.add(sp);
+            this._smoke.push({ sprite: sp, mat, life: 0, maxLife: 1, vel: new THREE.Vector3(), growth: 1, active: false, startScale: 0.2 });
+        }
+
+        // ---- Shockwave rings (explosions) ---------------------------
+        const shockGeo = new THREE.RingGeometry(0.55, 0.7, 32);
+        for (let i = 0; i < SHOCK_COUNT; i++) {
+            const mat = new THREE.MeshBasicMaterial({
+                color: 0xffd9a0, transparent: true, opacity: 0, depthWrite: false,
+                blending: THREE.AdditiveBlending, side: THREE.DoubleSide
+            });
+            const mesh = new THREE.Mesh(shockGeo, mat);
+            mesh.visible = false;
+            mesh.rotation.x = -Math.PI / 2;
+            scene.add(mesh);
+            this._shock.push({ mesh, mat, life: 0, maxLife: 0.5, radius: 8, active: false });
+        }
+        this._shockGeo = shockGeo;
 
         // ---- Floating damage numbers (pooled DOM nodes) --------------
         if (this.domLayer) {
@@ -235,6 +283,62 @@ export const Pools = {
         }
     },
 
+    /** Soft smoke wisp (muzzle smoke, barrel smoke, dust plumes). */
+    smoke(point, opts = {}) {
+        if (!settings.particles || !this._ready) return;
+        let slot = null;
+        for (let k = 0; k < SMOKE_COUNT; k++) {
+            const cand = this._smoke[(this._smokeIndex + k) % SMOKE_COUNT];
+            if (!cand.active) { slot = cand; this._smokeIndex = (this._smokeIndex + k + 1) % SMOKE_COUNT; break; }
+        }
+        if (!slot) slot = this._smoke[this._smokeIndex++ % SMOKE_COUNT];
+        slot.sprite.position.copy(point);
+        slot.sprite.visible = true;
+        slot.startScale = opts.size ?? 0.12;
+        slot.sprite.scale.setScalar(slot.startScale);
+        slot.mat.color.setHex(opts.color ?? 0xd9d5cd);
+        slot.mat.opacity = opts.opacity ?? 0.35;
+        slot.vel.set(
+            opts.vx ?? (Math.random() - 0.5) * 0.25,
+            opts.vy ?? 0.5 + Math.random() * 0.45,
+            opts.vz ?? (Math.random() - 0.5) * 0.25
+        );
+        slot.growth = opts.growth ?? 1.8;
+        slot.life = slot.maxLife = opts.life ?? 0.9;
+        slot.drag = opts.drag ?? 1.2;
+        slot.active = true;
+    },
+
+    /** Expanding shockwave ring for explosions. */
+    shockwave(point, radius = 8, color = 0xffd9a0) {
+        if (!this._ready) return;
+        let slot = null;
+        for (let k = 0; k < SHOCK_COUNT; k++) {
+            const cand = this._shock[(this._shockIndex + k) % SHOCK_COUNT];
+            if (!cand.active) { slot = cand; this._shockIndex = (this._shockIndex + k + 1) % SHOCK_COUNT; break; }
+        }
+        if (!slot) slot = this._shock[this._shockIndex++ % SHOCK_COUNT];
+        slot.mesh.position.copy(point);
+        slot.mesh.position.y = Math.max(0.08, point.y - 0.02);
+        slot.mesh.visible = true;
+        slot.radius = radius;
+        slot.mesh.scale.setScalar(0.4);
+        slot.mat.color.setHex(color);
+        slot.mat.opacity = 0.85;
+        slot.life = slot.maxLife = 0.55;
+        slot.active = true;
+    },
+
+    /** Metal ricochet: a short hot spark line plus a couple of embers. */
+    ricochet(point, direction) {
+        if (!this._ready) return;
+        const dir = this._tmpVec.copy(direction).normalize();
+        const end = point.clone().addScaledVector(dir, 1.6 + Math.random() * 2.2);
+        end.y += 0.35;
+        this.tracer(point, end, 0xffe1a3);
+        this.particles(point, 0xffc46b, 4, 7, { life: 0.22, size: 0.55 });
+    },
+
     /** Floating damage number with own (pooled) DOM node. */
     dmgNumber(worldPos, dmg, isHead, camera) {
         if (!settings.dmgNums || !this._ready || !this._dmg.length) return;
@@ -333,6 +437,37 @@ export const Pools = {
             }
         }
 
+        // Smoke wisps: rise, expand, fade.
+        for (const sm of this._smoke) {
+            if (!sm.active) continue;
+            sm.life -= dt;
+            if (sm.life <= 0) {
+                sm.active = false;
+                sm.sprite.visible = false;
+                continue;
+            }
+            const k = sm.life / sm.maxLife;
+            sm.vel.y += 0.25 * dt;
+            if (sm.drag) sm.vel.multiplyScalar(Math.max(0, 1 - sm.drag * dt));
+            sm.sprite.position.addScaledVector(sm.vel, dt);
+            sm.sprite.scale.setScalar(sm.startScale * (1 + (1 - k) * sm.growth * 3.2));
+            sm.mat.opacity = Math.max(0, k * k * 0.4);
+        }
+
+        // Shockwave rings expand and fade.
+        for (const sh of this._shock) {
+            if (!sh.active) continue;
+            sh.life -= dt;
+            if (sh.life <= 0) {
+                sh.active = false;
+                sh.mesh.visible = false;
+                continue;
+            }
+            const t = 1 - sh.life / sh.maxLife;
+            sh.mesh.scale.setScalar(0.4 + t * sh.radius);
+            sh.mat.opacity = Math.max(0, (1 - t) * 0.85);
+        }
+
         // Damage numbers are DOM: expire by timer, hide by opacity.
         for (const d of this._dmg) {
             if (!d.active) continue;
@@ -352,6 +487,8 @@ export const Pools = {
         for (const d of this._decals) { d.active = false; d.mesh.visible = false; }
         for (const p of this._particles) { p.active = false; p.mesh.visible = false; }
         for (const d of this._dmg) { d.active = false; d.el.style.opacity = '0'; d.el.classList.remove('anim-dmg'); }
+        for (const sm of this._smoke) { sm.active = false; sm.sprite.visible = false; }
+        for (const sh of this._shock) { sh.active = false; sh.mesh.visible = false; }
     },
 
     /** Fully release GPU resources (page teardown / HMR). */
@@ -362,6 +499,10 @@ export const Pools = {
         for (const d of this._decals) { d.mat.dispose(); this.scene.remove(d.mesh); }
         for (const p of this._particles) this.scene.remove(p.mesh);
         for (const m of this._particleMats.values()) m.dispose();
+        for (const sm of this._smoke) { sm.mat.dispose(); this.scene.remove(sm.sprite); }
+        for (const sh of this._shock) { sh.mat.dispose(); this.scene.remove(sh.mesh); }
+        if (this._shockGeo) this._shockGeo.dispose();
+        if (this._smokeTex) this._smokeTex.dispose();
         this._particleGeo.dispose();
         this._decalGeo.dispose();
         if (this._tracerGeo) this._tracerGeo.dispose();

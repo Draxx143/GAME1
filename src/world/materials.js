@@ -175,6 +175,93 @@ export function buildMaterials(renderer) {
     MATS.cyanAccent = new THREE.MeshStandardMaterial({ color: 0x22d3ee, metalness: 0.85, roughness: 0.2, emissive: 0x0891b2, emissiveIntensity: 0.7 });
     MATS.crimsonAccent = new THREE.MeshStandardMaterial({ color: 0xf43f5e, metalness: 0.85, roughness: 0.2, emissive: 0xbe123c, emissiveIntensity: 0.7 });
 
+    /* 6. Scratched gunmetal (weapons) ------------------------------ */
+    const gunWear = createPBRSet((c, b, r) => {
+        c.fillStyle = '#3a4048'; c.fillRect(0, 0, 512, 512);
+        b.fillStyle = '#808080'; b.fillRect(0, 0, 512, 512);
+        r.fillStyle = '#4a4a4a'; r.fillRect(0, 0, 512, 512);
+        // brushed horizontal grain
+        for (let i = 0; i < 1400; i++) {
+            const y = Math.random() * 512;
+            const len = 40 + Math.random() * 220;
+            const x = Math.random() * 512;
+            c.strokeStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.07)';
+            c.lineWidth = 1;
+            c.beginPath(); c.moveTo(x, y); c.lineTo(x + len, y + (Math.random() - 0.5) * 2); c.stroke();
+        }
+        // chipped paint / scratches revealing bare metal
+        for (let i = 0; i < 260; i++) {
+            const x = Math.random() * 512;
+            const y = Math.random() * 512;
+            const w = 2 + Math.random() * 16;
+            c.fillStyle = Math.random() > 0.45 ? 'rgba(210,220,230,0.5)' : 'rgba(10,10,12,0.5)';
+            c.fillRect(x, y, w, 1 + Math.random() * 2);
+            b.fillStyle = Math.random() > 0.5 ? '#f0f0f0' : '#101010';
+            b.fillRect(x, y, w, 2);
+            r.fillStyle = 'rgba(30,30,30,0.55)';
+            r.fillRect(x, y, w, 2);
+        }
+        // edge darkening
+        const g = c.createLinearGradient(0, 0, 0, 512);
+        g.addColorStop(0, 'rgba(0,0,0,0.35)');
+        g.addColorStop(0.15, 'rgba(0,0,0,0)');
+        g.addColorStop(0.85, 'rgba(0,0,0,0)');
+        g.addColorStop(1, 'rgba(0,0,0,0.35)');
+        c.fillStyle = g; c.fillRect(0, 0, 512, 512);
+    }, 1, 1);
+    MATS.gunSteel = new THREE.MeshStandardMaterial({
+        ...gunWear, metalness: 0.92, roughness: 0.42, color: 0x9aa4b2
+    });
+
+    /* 7. Wood grain (AK furniture / crates) ------------------------ */
+    const woodgrain = createPBRSet((c, b, r) => {
+        c.fillStyle = '#6d3b18'; c.fillRect(0, 0, 512, 512);
+        b.fillStyle = '#808080'; b.fillRect(0, 0, 512, 512);
+        r.fillStyle = '#6a6a6a'; r.fillRect(0, 0, 512, 512);
+        for (let i = 0; i < 90; i++) {
+            const y = i * 6 + Math.random() * 3;
+            c.strokeStyle = `rgba(${40 + Math.random() * 40},${18 + Math.random() * 16},6,${0.25 + Math.random() * 0.35})`;
+            c.lineWidth = 1 + Math.random() * 3;
+            c.beginPath();
+            c.moveTo(0, y);
+            for (let x = 0; x <= 512; x += 32) c.lineTo(x, y + Math.sin(x * 0.02 + i) * 3.5);
+            c.stroke();
+            b.strokeStyle = Math.random() > 0.5 ? '#cfcfcf' : '#4a4a4a';
+            b.lineWidth = 2;
+            b.beginPath(); b.moveTo(0, y); b.lineTo(512, y); b.stroke();
+        }
+        // knots
+        for (let i = 0; i < 5; i++) {
+            const x = Math.random() * 512;
+            const y = Math.random() * 512;
+            const rg = c.createRadialGradient(x, y, 2, x, y, 26);
+            rg.addColorStop(0, 'rgba(30,12,4,0.85)');
+            rg.addColorStop(1, 'rgba(30,12,4,0)');
+            c.fillStyle = rg; c.beginPath(); c.arc(x, y, 26, 0, Math.PI * 2); c.fill();
+        }
+    }, 1, 1);
+    MATS.woodFurniture = new THREE.MeshStandardMaterial({
+        ...woodgrain, metalness: 0.06, roughness: 0.5, color: 0xb06a32
+    });
+
+    /* 8. Glass, holo optics, rubber, painted metal, foliage --------- */
+    MATS.opticGlass = new THREE.MeshPhysicalMaterial({
+        color: 0x7fd4ff, metalness: 0, roughness: 0.06, transparent: true, opacity: 0.35,
+        transmission: 0.65, thickness: 0.05, emissive: 0x0e7490, emissiveIntensity: 0.35
+    });
+    MATS.holoGlass = new THREE.MeshBasicMaterial({
+        color: 0x22d3ee, transparent: true, opacity: 0.22, side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending, depthWrite: false
+    });
+    MATS.rubber = new THREE.MeshStandardMaterial({ color: 0x0d0f11, roughness: 0.95, metalness: 0.02 });
+    MATS.paintedMetal = new THREE.MeshStandardMaterial({ color: 0x8a939e, metalness: 0.55, roughness: 0.55 });
+    MATS.rustMetal = new THREE.MeshStandardMaterial({ color: 0x8a4a22, metalness: 0.35, roughness: 0.85 });
+    MATS.foliage = new THREE.MeshStandardMaterial({ color: 0x3f4a26, roughness: 0.95, metalness: 0.02, side: THREE.DoubleSide });
+    MATS.lampWarm = new THREE.MeshStandardMaterial({ color: 0xffe6b0, emissive: 0xffb84d, emissiveIntensity: 2.4, roughness: 0.4 });
+    MATS.lampCool = new THREE.MeshStandardMaterial({ color: 0xd6f2ff, emissive: 0x7dd3fc, emissiveIntensity: 2.4, roughness: 0.4 });
+    MATS.cable = new THREE.MeshStandardMaterial({ color: 0x11161c, roughness: 0.8, metalness: 0.3 });
+    MATS.paintStripe = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.7, metalness: 0.1 });
+
     return MATS;
 }
 

@@ -21,15 +21,17 @@ import {
 } from '../data/weapons.js';
 import {
     settings, career, loadSave, scheduleSave, saveNow, bindAutoSave,
-    recordShot, recordHit, recordKill, recordDeath, recordMatch, accuracyPercent
+    recordShot, recordHit, recordKill, recordDeath, recordMatch, accuracyPercent,
+    skinAccentFor
 } from '../core/store.js';
 import { AudioSys } from '../core/audio.js';
 import { Pools } from '../core/pools.js';
 import { MATS, buildMaterials } from '../world/materials.js';
 import { World } from '../world/arena.js';
-import { createCharacterRig, updateHPBar, disposeRig } from '../world/characters.js';
+import { createCharacterRig, updateHPBar, disposeRig, poseDeath, resetRig, animateCharacter } from '../world/characters.js';
+import { Lighting } from '../world/lighting.js';
 import {
-    VM, initViewmodel, buildWeaponModel, muzzleWorldPosition, triggerMuzzleFlash, hideMuzzleFlash
+    VM, buildWeaponModel, animateViewmodel, setViewmodelVisible
 } from '../player/viewmodel.js';
 import { HUD } from '../ui/hud.js';
 import { Shop } from '../ui/shop.js';
@@ -39,7 +41,8 @@ import { $, clamp, setText, copyToClipboard } from '../core/utils.js';
 /* ================================================================== */
 /* Module state                                                       */
 /* ================================================================== */
-let renderer, scene, camera, composer, bloomPass, dirLight, hemiLight, rimLight, skyMat;
+let renderer, scene, camera, composer, bloomPass, dirLight, hemiLight, rimLight, skyMat, muzzleLight;
+let muzzleLightTimer = 0;
 let useComposer = true;
 let canvasEl;
 
@@ -92,6 +95,7 @@ const EYE_CROUCH = 0.98;
 
 const tmpVecA = new THREE.Vector3();
 const tmpVecB = new THREE.Vector3();
+const tmpVecC = new THREE.Vector3();
 const ray = new THREE.Raycaster();
 
 const player = {
@@ -145,31 +149,46 @@ function createSkyDome() {
         side: THREE.BackSide, depthWrite: false,
         uniforms: {
             uTime: { value: 0 },
-            uSunDir: { value: new THREE.Vector3(0.55, 0.48, -0.68).normalize() }
+            uSunDir: { value: new THREE.Vector3(0.55, 0.48, -0.68).normalize() },
+            uHorizon: { value: new THREE.Color(0xffae6a) },
+            uMid: { value: new THREE.Color(0x5ca3eb) },
+            uZenith: { value: new THREE.Color(0x17479e) },
+            uGround: { value: new THREE.Color(0x735638) },
+            uSunColor: { value: new THREE.Color(0xfff2d0) },
+            uSunPower: { value: 2.2 },
+            uClouds: { value: 1.0 },
+            uStars: { value: 0.0 }
         },
         vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
         fragmentShader: `
             uniform float uTime; uniform vec3 uSunDir; varying vec3 vDir;
+            uniform vec3 uHorizon; uniform vec3 uMid; uniform vec3 uZenith; uniform vec3 uGround;
+            uniform vec3 uSunColor; uniform float uSunPower; uniform float uClouds; uniform float uStars;
             float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
             float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
                 return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
             void main(){
                 vec3 d = normalize(vDir);
                 float h = max(d.y, 0.0);
-                vec3 horizon = vec3(1.0, 0.68, 0.42);
-                vec3 mid = vec3(0.36, 0.64, 0.92);
-                vec3 zenith = vec3(0.09, 0.28, 0.68);
-                vec3 col = mix(horizon, mid, smoothstep(0.0, 0.28, h));
-                col = mix(col, zenith, smoothstep(0.25, 0.85, h));
-                if(d.y < 0.0) col = mix(horizon, vec3(0.45,0.34,0.22), smoothstep(0.0, -0.35, d.y));
+                vec3 col = mix(uHorizon, uMid, smoothstep(0.0, 0.3, h));
+                col = mix(col, uZenith, smoothstep(0.26, 0.9, h));
+                if(d.y < 0.0) col = mix(uHorizon, uGround, smoothstep(0.0, -0.35, d.y));
+
                 float sunAmt = max(dot(d, uSunDir), 0.0);
-                col += vec3(1.0, 0.78, 0.45) * pow(sunAmt, 10.0) * 0.45;
-                col += vec3(1.0, 0.96, 0.85) * smoothstep(0.996, 0.9992, sunAmt) * 2.2;
-                if(d.y > 0.04){
+                col += uSunColor * pow(sunAmt, 10.0) * 0.45 * uSunPower;
+                col += uSunColor * smoothstep(0.9955, 0.9992, sunAmt) * 2.4 * uSunPower;
+
+                if(d.y > 0.04 && uClouds > 0.02){
                     vec2 uv = d.xz / (d.y + 0.15) * 1.4 + vec2(uTime * 0.015, uTime * 0.008);
                     float cl = noise(uv) * 0.6 + noise(uv * 2.3) * 0.4;
-                    cl = smoothstep(0.56, 0.82, cl) * smoothstep(0.04, 0.22, d.y);
-                    col = mix(col, vec3(1.0, 0.94, 0.88), cl * 0.55);
+                    cl = smoothstep(0.56, 0.82, cl) * smoothstep(0.04, 0.22, d.y) * uClouds;
+                    col = mix(col, mix(vec3(1.0, 0.94, 0.88), uHorizon, 0.35), cl * 0.55);
+                }
+                if(uStars > 0.02 && d.y > 0.02){
+                    float st = hash(floor(d.xz * 220.0 + d.y * 90.0));
+                    float twinkle = 0.55 + 0.45 * sin(uTime * 2.0 + st * 60.0);
+                    float mask = smoothstep(0.9975, 0.9995, st) * smoothstep(0.05, 0.35, d.y);
+                    col += vec3(0.85, 0.92, 1.0) * mask * twinkle * uStars;
                 }
                 gl_FragColor = vec4(col, 1.0);
             }`
@@ -188,13 +207,25 @@ function initThree() {
     camera.rotation.order = 'YXZ';
     scene.add(camera);
 
-    renderer = new THREE.WebGLRenderer({ canvas: canvasEl, antialias: true, powerPreference: 'high-performance' });
+    renderer = new THREE.WebGLRenderer({
+        canvas: canvasEl, antialias: true, powerPreference: 'high-performance',
+        stencil: false, alpha: false, preserveDrawingBuffer: false
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = settings.brightness;
+    // --- lighting preset + atmospheric exposure ---------------------
+    if (applied.lightPreset !== settings.lightPreset) {
+        applied.lightPreset = settings.lightPreset;
+        Lighting.apply(settings.lightPreset || 'golden');
+    }
+    const exposureMul = Lighting.exposureMultiplier ? Lighting.exposureMultiplier() : 1;
+    renderer.toneMappingExposure = settings.brightness * exposureMul;
+    if (renderer.shadowMap.enabled !== settings.shadows) renderer.shadowMap.enabled = settings.shadows;
     renderer.shadowMap.enabled = settings.shadows;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.autoUpdate = true;
 
     try {
         composer = new EffectComposer(renderer);
@@ -232,8 +263,17 @@ function initThree() {
     rimLight.position.set(-40, 25, 45);
     scene.add(rimLight);
 
+    // live muzzle flash light: briefly lights the world around the gun
+    muzzleLight = new THREE.PointLight(0xffb257, 0, 12, 2);
+    scene.add(muzzleLight);
+
     World.build(scene, MATS);
-    initViewmodel(camera);
+
+    Lighting.init({ scene, renderer, dirLight, hemiLight, rimLight, skyMat });
+    Lighting.apply(settings.lightPreset || 'golden');
+
+    VM.init(camera);
+    VM.syncCamera(settings.fov, window.innerWidth / window.innerHeight);
     initHeroMenuOperator();
     Pools.init({
         scene,
@@ -247,7 +287,7 @@ function initThree() {
 }
 
 function initHeroMenuOperator() {
-    heroOperator = createCharacterRig(0x1e3a5f, 0x22d3ee, 1.15);
+    heroOperator = createCharacterRig(0x1e3a5f, 0x22d3ee, 1.15, 'OPERATOR', '#67e8f9', false, 'operator');
     heroOperator.position.set(4, 0, 12);
     heroOperator.rotation.y = 0.5;
     scene.add(heroOperator);
@@ -257,8 +297,11 @@ function onResize() {
     if (!renderer) return;
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
     renderer.setSize(window.innerWidth, window.innerHeight);
     if (composer) composer.setSize(window.innerWidth, window.innerHeight);
+    if (bloomPass) bloomPass.setSize(window.innerWidth, window.innerHeight);
+    VM.syncCamera(camera.fov, camera.aspect);
 }
 
 /* ================================================================== */
@@ -269,7 +312,9 @@ function currentWeapon() { return WEAPONS[currentWeaponId()]; }
 function currentStats() { return statsFor(currentWeaponId(), player.levels[currentWeaponId()] || 1); }
 
 function refreshWeaponModel() {
-    buildWeaponModel(WEAPONS, currentWeaponId(), player.levels[currentWeaponId()] || 1);
+    const id = currentWeaponId();
+    VM.syncCamera(camera ? camera.fov : settings.fov, camera ? camera.aspect : window.innerWidth / window.innerHeight);
+    buildWeaponModel(WEAPONS, id, player.levels[id] || 1, skinAccentFor(id));
 }
 
 /* ================================================================== */
@@ -392,7 +437,7 @@ function spawnWaveEnemy() {
     const cfg = ENEMY_CONFIG[cls];
     const hpM = 1 + (wave - 1) * 0.22;
     const dmgM = 1 + (wave - 1) * 0.14;
-    const mesh = createCharacterRig(cfg.col, cfg.vis, cfg.sc, null, '#fff', !!cfg.laser);
+    const mesh = createCharacterRig(cfg.col, cfg.vis, cfg.sc, null, '#fff', !!cfg.laser, cls);
     const spawns = [[-34, -34], [34, -34], [0, -36], [-36, 0], [36, 0], [-22, -22], [22, -22]];
     const sp = spawns[Math.floor(Math.random() * spawns.length)];
     const p = safeSpawnPoint(sp[0] + (Math.random() - 0.5) * 3, sp[1] + (Math.random() - 0.5) * 3);
@@ -422,7 +467,7 @@ function spawnBot(bot) {
     const mesh = createCharacterRig(
         isCT ? 0x1e3a5f : 0x573b26,
         isCT ? 0x22d3ee : 0xf59e0b,
-        1.0, bot.name, isCT ? '#38bdf8' : '#fb923c'
+        1.0, bot.name, isCT ? '#38bdf8' : '#fb923c', false, isCT ? 'operator' : 'trooper'
     );
     const x = (Math.random() - 0.5) * 14;
     const z = isCT ? -34 : 34;
@@ -667,20 +712,32 @@ function closeShop() {
 /* ================================================================== */
 /* Combat                                                             */
 /* ================================================================== */
-function spawnImpact(point, normal, surface) {
+function spawnImpact(point, normal, surface, dir) {
     if (surface === 'metal') {
         Pools.particles(point, 0xffb703, 8, 6, { life: 0.3, size: 0.8 });
         Pools.particles(point, 0xfff3c4, 4, 9, { life: 0.18, size: 0.6 });
         Pools.decal(point, normal, 0x1a1a1a);
+        // ricochets: spark line bouncing off the plate
+        if (Math.random() < 0.55) {
+            const bounce = (dir ? dir.clone() : ray.ray.direction.clone())
+                .reflect(normal).normalize();
+            Pools.ricochet(point, bounce);
+        }
+        Pools.smoke(point, { size: 0.08, life: 0.5, opacity: 0.18, vy: 0.3, color: 0xcfd4d8 });
     } else if (surface === 'wood') {
-        Pools.particles(point, 0x9a6b3a, 7, 5, { life: 0.45, size: 1, gravity: 12 });
+        Pools.particles(point, 0x9a6b3a, 9, 5.5, { life: 0.5, size: 1, gravity: 12 });
+        Pools.particles(point, 0x6b4a24, 3, 3, { life: 0.7, size: 1.4, gravity: 9 });
         Pools.decal(point, normal, 0x2a1c10);
+        Pools.smoke(point, { size: 0.1, life: 0.6, opacity: 0.2, color: 0xc7ad8a });
     } else if (surface === 'sand') {
-        Pools.particles(point, 0xd6c2a1, 6, 4, { life: 0.6, size: 1.3, gravity: 6, drag: 2 });
+        Pools.particles(point, 0xd6c2a1, 7, 4, { life: 0.65, size: 1.3, gravity: 6, drag: 2 });
+        Pools.smoke(point, { size: 0.16, life: 0.8, opacity: 0.3, color: 0xe4d3b0 });
         Pools.decal(point, normal, 0x2b2118);
     } else {
-        Pools.particles(point, 0xd6c2a1, 5, 5, { life: 0.4, size: 1 });
+        Pools.particles(point, 0xd6c2a1, 6, 5, { life: 0.45, size: 1 });
+        Pools.particles(point, 0xffffff, 2, 8, { life: 0.12, size: 0.5 });
         Pools.decal(point, normal, 0x151515);
+        Pools.smoke(point, { size: 0.12, life: 0.7, opacity: 0.22, color: 0xd8d2c8 });
     }
 }
 
@@ -723,11 +780,26 @@ function shoot(heavyMelee = false) {
     recordShot();
     AudioSys.playShot(stats);
 
-    // --- muzzle flash + casing -------------------------------------
+    // --- muzzle flash + smoke + casing ------------------------------
     camera.updateMatrixWorld(true);
-    triggerMuzzleFlash(stats.silenced ? 1.5 : 5.5);
-    setTimeout(() => hideMuzzleFlash(), 45);
-    const ejectOrigin = new THREE.Vector3(0.32, -0.15, -0.42).applyMatrix4(camera.matrixWorld);
+    VM.flash(stats.silenced ? 1.4 : 5.2);
+    const muzzlePos = VM.muzzleWorld(tmpVecA).clone();
+    muzzleLight.position.copy(muzzlePos);
+    muzzleLight.intensity = stats.silenced ? 6 : 22;
+    muzzleLightTimer = 0.055;
+    if (settings.particles) {
+        Pools.smoke(muzzlePos, {
+            size: 0.07, life: 0.55, opacity: stats.silenced ? 0.16 : 0.26,
+            vy: 0.55, growth: 2.4, vx: (Math.random() - 0.5) * 0.2, vz: (Math.random() - 0.5) * 0.2,
+            color: stats.silenced ? 0xdfe3e6 : 0xe9e2d6
+        });
+    }
+    const camRightVec = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+    const camUpVec = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+    const ejectOrigin = muzzlePos.clone()
+        .addScaledVector(camRightVec, 0.16)
+        .addScaledVector(camUpVec, 0.07)
+        .addScaledVector(ray.ray.direction, -0.9);
     Pools.casing(ejectOrigin, new THREE.Vector3(1, 0.45, 0.1).applyQuaternion(camera.quaternion).multiplyScalar(2.6 + Math.random()));
 
     // --- recoil / spread -------------------------------------------
@@ -741,7 +813,6 @@ function shoot(heavyMelee = false) {
     ray.setFromCamera(new THREE.Vector2((Math.random() - 0.5) * spread, (Math.random() - 0.5) * spread), camera);
     ray.far = 180;
 
-    const muzzlePos = muzzleWorldPosition(tmpVecA).clone();
     let end = muzzlePos.clone().addScaledVector(ray.ray.direction, 120);
 
     const hits = ray.intersectObjects(combatTargets, true);
@@ -752,8 +823,23 @@ function shoot(heavyMelee = false) {
         if (obj.userData.entity) {
             const e = obj.userData.entity;
             const head = obj.userData.part === 'head';
-            damageEntity(e, Math.round(stats.dmg * (head ? 2.2 : 1)), head, player.name, stats.name, hit.point, true, {});
+            damageEntity(e, Math.round(stats.dmg * (head ? 2.2 : 1)), head, player.name, stats.name, hit.point, true, { dir: ray.ray.direction });
             Pools.particles(hit.point, head ? 0xfbbf24 : 0xdc2626, head ? 10 : 6, 6, { life: 0.35 });
+        } else if (obj.userData.crate) {
+            const crate = obj.userData.crate;
+            const normal = hit.face
+                ? hit.face.normal.clone().transformDirection(obj.matrixWorld)
+                : ray.ray.direction.clone().negate();
+            const broke = World.damageCrate(crate, stats.dmg);
+            Pools.particles(hit.point, 0xb08050, broke ? 16 : 8, 6, { life: 0.55, size: 1.1, gravity: 11 });
+            Pools.particles(hit.point, 0x6b4a24, broke ? 10 : 4, 4, { life: 0.8, size: 1.6, gravity: 8 });
+            Pools.decal(hit.point, normal, 0x2a1c10);
+            Pools.smoke(hit.point, { size: 0.2, life: 1.0, opacity: 0.3, color: 0xbfa887, growth: 3 });
+            if (broke) {
+                Pools.shockwave(new THREE.Vector3(crate.center.x, crate.center.y - 0.4, crate.center.z), 2.5, 0xd9b487);
+                AudioSys.playClink();
+                rebuildCombatTargets();
+            }
         } else if (obj.userData.barrel || (obj.parent && obj.parent.userData.barrel)) {
             const barrel = obj.userData.barrel || obj.parent.userData.barrel;
             barrel.hp -= stats.dmg;
@@ -769,7 +855,7 @@ function shoot(heavyMelee = false) {
             const normal = hit.face
                 ? hit.face.normal.clone().transformDirection(obj.matrixWorld)
                 : ray.ray.direction.clone().negate();
-            spawnImpact(hit.point, normal, surface);
+            spawnImpact(hit.point, normal, surface, ray.ray.direction);
         }
     }
 
@@ -787,9 +873,17 @@ function shoot(heavyMelee = false) {
 
 function explode(center, radius, maxDamage, sourceName) {
     AudioSys.playExplosion();
-    Pools.particles(center, 0xff6b00, 20, 13, { life: 0.5, size: 1.6, gravity: 8 });
-    Pools.particles(center, 0x333333, 12, 7, { life: 0.9, size: 2.2, gravity: 2, drag: 1.5 });
-    Pools.particles(center, 0xffe0a3, 8, 17, { life: 0.25, size: 1.1 });
+    Pools.particles(center, 0xff6b00, 22, 13, { life: 0.5, size: 1.6, gravity: 8 });
+    Pools.particles(center, 0x333333, 14, 7, { life: 1.1, size: 2.2, gravity: 2, drag: 1.5 });
+    Pools.particles(center, 0xffe0a3, 10, 17, { life: 0.25, size: 1.1 });
+    Pools.shockwave(center, radius * 0.9, 0xffd6a0);
+    Pools.shockwave(center, radius * 0.5, 0xfff0c8);
+    for (let i = 0; i < 6; i++) {
+        Pools.smoke(
+            new THREE.Vector3(center.x + (Math.random() - 0.5) * 2, center.y + Math.random() * 1.5, center.z + (Math.random() - 0.5) * 2),
+            { size: 0.6, life: 1.8 + Math.random(), opacity: 0.35, growth: 5, vy: 0.8 + Math.random() * 0.6, color: 0x4a4640, drag: 0.9 }
+        );
+    }
     const distP = player.pos.distanceTo(center);
     if (distP < 25) player.shake = Math.max(player.shake, (1 - distP / 25) * 0.25);
     // Scorch mark on the ground.
@@ -829,6 +923,13 @@ function damageEntity(e, dmg, isHead, killer, weaponName, hitPoint, byPlayer, op
         e.alive = false;
         e.dying = true;
         e.deathT = 0;
+        e.deathHead = !!isHead;
+        const kd = opts.dir
+            ? opts.dir.clone()
+            : (hitPoint ? hitPoint.clone().sub(e.mesh.position) : new THREE.Vector3(0, 0, 1));
+        kd.y = 0;
+        if (kd.lengthSq() < 1e-4) kd.set(0, 0, 1);
+        e.deathDir = kd.normalize();
         if (rig) {
             if (rig.hpBar) rig.hpBar.visible = false;
             if (rig.laser) rig.laser.visible = false;
@@ -971,13 +1072,13 @@ function updateScopeUI() {
     const weapon = currentWeapon();
     const maxScope = weapon && weapon.scope ? weapon.scope : 0;
     HUD.setScope(player.scopeLvl, maxScope);
-    if (VM.root) VM.root.visible = player.scopeLvl === 0;
+    setViewmodelVisible(player.scopeLvl === 0);
 }
 
 /* ================================================================== */
 /* Settings                                                           */
 /* ================================================================== */
-const applied = { graphics: null, shadows: null, resScale: null, bloom: null };
+const applied = { graphics: null, shadows: null, resScale: null, bloom: null, lightPreset: null };
 let adaptiveScale = 1;
 
 function applyPixelRatio() {
@@ -1023,12 +1124,28 @@ function applySettings(initial = false) {
     }
     if (initial) applyPixelRatio();
 
-    renderer.toneMappingExposure = settings.brightness;
+    // --- lighting preset + atmospheric exposure ---------------------
+    if (applied.lightPreset !== settings.lightPreset) {
+        applied.lightPreset = settings.lightPreset;
+        Lighting.apply(settings.lightPreset || 'golden');
+    }
+    const exposureMul = Lighting.exposureMultiplier ? Lighting.exposureMultiplier() : 1;
+    renderer.toneMappingExposure = settings.brightness * exposureMul;
+    if (renderer.shadowMap.enabled !== settings.shadows) renderer.shadowMap.enabled = settings.shadows;
     if (Math.abs(camera.fov - settings.fov) > 0.01 && player.scopeLvl === 0) {
         camera.fov = settings.fov;
         camera.updateProjectionMatrix();
     }
     if (World.dust) World.dust.visible = settings.particles;
+    for (const blob of World.contactBlobs || []) blob.visible = settings.contactShadows !== false;
+    for (const ent of entities) {
+        const r = ent.mesh && ent.mesh.userData.rig;
+        if (r && r.shadow) r.shadow.visible = settings.contactShadows !== false;
+    }
+    if (heroOperator) {
+        const hr = heroOperator.userData.rig;
+        if (hr && hr.shadow) hr.shadow.visible = settings.contactShadows !== false;
+    }
     HUD.showFps(settings.showFps);
     AudioSys.updateAmb();
     HUD.applyCrosshair(true);
@@ -1048,6 +1165,12 @@ function applySettings(initial = false) {
     syncCheck('set-dmgnums', settings.dmgNums);
     syncCheck('set-fps', settings.showFps);
     syncCheck('set-adaptive', settings.adaptiveRes);
+    syncCheck('set-motionfx', settings.motionFX);
+    const presetBtns = document.querySelectorAll('.light-preset-btn');
+    for (const b of presetBtns) {
+        const cls = `light-preset-btn py-2 rounded-xl font-bold text-xs border ${b.dataset.preset === settings.lightPreset ? 'border-sky-400 bg-sky-500/20 text-sky-200' : 'border-slate-700 bg-slate-900 text-slate-400'}`;
+        if (b.__cls !== cls) { b.__cls = cls; b.className = cls; }
+    }
     syncInput('set-sens', settings.sens, 'val-sens', settings.sens.toFixed(1));
     syncInput('set-adssens', settings.adsSens, 'val-adssens', settings.adsSens.toFixed(2));
     syncCheck('set-invert', settings.invertY);
@@ -1203,7 +1326,7 @@ function animate() {
             camera.position.set(4 + Math.sin(menuAng) * 5.2, 2.2 + Math.sin(menuAng * 1.4) * 0.25, 12 + Math.cos(menuAng) * 5.2);
             camera.lookAt(4, 1.35, 12);
         }
-        if (VM.root) VM.root.visible = false;
+        setViewmodelVisible(false);
         Pools.update(dt);
         renderFrame();
         return;
@@ -1260,6 +1383,17 @@ function renderFrame() {
         (settings.graphics === 'high' || settings.graphics === 'ultra');
     if (useBloom) composer.render();
     else renderer.render(scene, camera);
+
+    // --- first-person viewmodel: own scene/camera, drawn on top -----
+    if (VM.scene && VM.camera) {
+        renderer.autoClear = false;
+        renderer.clearDepth();
+        const prevShadow = renderer.shadowMap.enabled;
+        renderer.shadowMap.enabled = false;
+        renderer.render(VM.scene, VM.camera);
+        renderer.shadowMap.enabled = prevShadow;
+        renderer.autoClear = true;
+    }
 }
 
 /* ================================================================== */
@@ -1449,31 +1583,39 @@ function updatePlayer(dt, sec) {
         }
     }
 
-    const bobX = Math.sin(player.bobT) * 0.012 * (1 - player.ads * 0.7);
-    const bobY = Math.abs(Math.cos(player.bobT)) * 0.014 * (1 - player.ads * 0.7);
-    const baseX = THREE.MathUtils.lerp(0.24, 0.0, player.ads);
-    const baseY = THREE.MathUtils.lerp(-0.22, -0.095, player.ads);
-    const baseZ = THREE.MathUtils.lerp(-0.42, -0.32, player.ads);
+    const bobX = Math.sin(player.bobT) * 0.011 * (1 - player.ads * 0.7);
+    const bobY = Math.abs(Math.cos(player.bobT)) * 0.013 * (1 - player.ads * 0.7);
+    const stats = currentStats();
 
-    VM.root.position.set(
-        baseX + bobX + player.swayX + Math.sin(sec * 1.5) * 0.004 - Math.sin(player.knifeAnim * Math.PI) * 0.18 + (player.sprinting ? -0.08 : 0),
-        baseY - bobY + player.swayY - player.landDip - player.equipAnim * 0.25 + Math.cos(sec * 3) * 0.002 + (player.sprinting ? -0.04 : 0),
-        baseZ + player.recoilPos - Math.sin(player.knifeAnim * Math.PI) * 0.22
-    );
-    VM.root.rotation.set(
-        player.recoilPos * 1.4 + (player.sprinting ? 0.55 : 0) - player.equipAnim * 0.6,
-        (player.sprinting ? 0.65 : 0) + Math.sin(player.inspectAnim * Math.PI * 2) * 0.65 + Math.sin(player.knifeAnim * Math.PI) * 0.9,
-        (player.crouched && !player.aiming ? 0.18 : 0) + Math.sin(player.inspectAnim * Math.PI) * 0.5
-    );
-    VM.slide.position.z = player.recoilPos * 0.55;
+    // Fully procedural first-person animation: bob, sway, recoil, slide,
+    // reload choreography, knife slash, inspect spin and equip raise.
+    animateViewmodel({
+        ads: player.ads,
+        sprinting: player.sprinting && !player.aiming,
+        crouch: player.crouched,
+        recoilPos: player.recoilPos,
+        swayX: player.swayX,
+        swayY: player.swayY,
+        landDip: player.landDip,
+        equipAnim: player.equipAnim,
+        inspectAnim: player.inspectAnim,
+        knifeAnim: player.knifeAnim,
+        bobX, bobY,
+        reloading: player.reloading,
+        reloadProgress: player.reloading ? (sec - player.reloadStart) / player.reloadDur : 0,
+        time: sec,
+        category: stats ? stats.cat : 'pistol',
+        adsAmount: player.ads
+    });
 
-    if (player.reloading) {
-        const p = (sec - player.reloadStart) / player.reloadDur;
-        VM.mag.position.y = p < 0.5 ? -Math.sin(p * Math.PI * 2) * 0.25 : 0;
-        VM.gun.rotation.z = Math.sin(p * Math.PI) * 0.45;
-    } else {
-        VM.mag.position.y = 0;
-        VM.gun.rotation.z = 0;
+    // Scope parallax: hide the gun body while fully scoped.
+    if (stats && stats.scope && player.scopeLvl > 0) setViewmodelVisible(player.scopeLvl === 0);
+    else setViewmodelVisible(true);
+
+    if (muzzleLightTimer > 0) {
+        muzzleLightTimer -= dt;
+        muzzleLight.intensity = Math.max(0, muzzleLight.intensity - dt * 260);
+        if (muzzleLightTimer <= 0) muzzleLight.intensity = 0;
     }
 
     HUD.updateCrosshair(Math.round(planarSpeed * 0.8 + player.spreadBonus * 260));
@@ -1499,10 +1641,7 @@ function updateEntities(dt, now) {
 
         if (e.dying) {
             e.deathT += dt;
-            if (rig) {
-                rig.pelvis.rotation.x = THREE.MathUtils.lerp(rig.pelvis.rotation.x, -1.45, dt * 8);
-                rig.pelvis.position.y = THREE.MathUtils.lerp(rig.pelvis.position.y, 0.2, dt * 8);
-            }
+            poseDeath(e.mesh, e.deathDir, e.deathHead, e.deathT, dt);
             if (e.deathT > 3.8) {
                 if (gameMode === 'endless') removeEntity(i);
                 else { e.dying = false; e.mesh.visible = false; }
@@ -1517,10 +1656,7 @@ function updateEntities(dt, now) {
                     e.alive = true;
                     e.hp = e.maxHp;
                     e.mesh.visible = true;
-                    if (rig) {
-                        rig.pelvis.rotation.x = 0;
-                        rig.pelvis.position.y = 0.92;
-                    }
+                    resetRig(e.mesh);
                     const spawn = safeSpawnPoint((Math.random() - 0.5) * 14, e.team === 'CT' ? -34 : 34);
                     e.mesh.position.set(spawn.x, 0, spawn.z);
                 }
@@ -1531,10 +1667,8 @@ function updateEntities(dt, now) {
         // hit flash
         if (e.flinch > 0) {
             e.flinch = Math.max(0, e.flinch - dt * 8);
-            rig.torso.rotation.x = -e.flinch * 0.35;
             rig.aMat.emissive.setHex(e.flinch > 0.4 ? 0xffffff : 0x000000);
         } else {
-            rig.torso.rotation.x = 0;
             rig.aMat.emissive.setHex(0x000000);
         }
 
@@ -1602,13 +1736,18 @@ function updateEntities(dt, now) {
         }
         e.mesh.position.y = World.getGroundY(e.mesh.position.x, e.mesh.position.z, e.mesh.position.y);
 
-        // run cycle
+        // run cycle + weapon handling (procedural, in characters.js)
         e.phase += dt * e.speed * 2.1;
-        rig.pelvis.position.y = 0.92 + Math.abs(Math.sin(e.phase)) * 0.06;
-        rig.legL.hip.rotation.x = Math.sin(e.phase) * 0.65;
-        rig.legR.hip.rotation.x = -Math.sin(e.phase) * 0.65;
-        rig.legL.knee.rotation.x = Math.max(0, -Math.sin(e.phase)) * 0.8;
-        rig.legR.knee.rotation.x = Math.max(0, Math.sin(e.phase)) * 0.8;
+        const strideSpeed = dist > 3.2 ? 1 : 0.45;
+        animateCharacter(rig, {
+            dt, time: now / 1000, phase: e.phase,
+            speed01: strideSpeed,
+            aim: e.cls === 'rusher' ? 0.15 : 0.9,
+            flinch: e.flinch,
+            recoil: Math.max(0, 1 - (now - e.lastFire) / 140),
+            lookYaw: 0,
+            lookPitch: THREE.MathUtils.clamp((player.pos.y - e.mesh.position.y) * -0.05, -0.3, 0.3)
+        });
 
         // marksman laser telegraph
         if (rig.laser) {
@@ -1804,6 +1943,15 @@ function bindEvents() {
     $('set-dmgnums').onchange = (e) => { settings.dmgNums = e.target.checked; applySettings(); scheduleSave(); };
     $('set-fps').onchange = (e) => { settings.showFps = e.target.checked; applySettings(); scheduleSave(); };
     $('set-adaptive').onchange = (e) => { settings.adaptiveRes = e.target.checked; applySettings(); scheduleSave(); };
+    const motionEl = $('set-motionfx');
+    if (motionEl) motionEl.onchange = (e) => { settings.motionFX = e.target.checked; applySettings(); scheduleSave(); };
+    document.querySelectorAll('.light-preset-btn').forEach((b) => {
+        b.onclick = () => {
+            settings.lightPreset = b.dataset.preset;
+            applySettings();
+            scheduleSave();
+        };
+    });
     $('set-sens').oninput = (e) => { settings.sens = +e.target.value; applySettings(); scheduleSave(); };
     $('set-adssens').oninput = (e) => { settings.adsSens = +e.target.value; applySettings(); scheduleSave(); };
     $('set-invert').onchange = (e) => { settings.invertY = e.target.checked; applySettings(); scheduleSave(); };
