@@ -13,6 +13,7 @@
  */
 
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { disposeObject3D } from '../core/utils.js';
 
 function MATS_RUBBER_FALLBACK(MATS) {
@@ -79,6 +80,7 @@ export const World = {
         this._buildTowers();
         this._buildAwningsAndRays();
         this._buildStoryProps();
+        this._buildDetail();
         this._buildMesas();
         this._buildShopZones();
         this.spawnBarrels();
@@ -781,6 +783,686 @@ export const World = {
         }
     },
 
+    /* ------------------------------------------------------------- */
+    /* Static-geometry helpers (merge + instance for GPU budget)     */
+    /* ------------------------------------------------------------- */
+
+    /**
+     * Merge a list of box/cylinder parts into ONE mesh.
+     * parts: { w,h,d | cyl:{r,h,seg}, x,y,z, rx,ry,rz }
+     */
+    _staticParts(parts, material, surface = 'metal', collideTop = null) {
+        const geos = [];
+        for (const p of parts) {
+            const g = p.cyl
+                ? new THREE.CylinderGeometry(p.cyl.r, p.cyl.rb ?? p.cyl.r, p.cyl.h, p.cyl.seg || 8)
+                : new THREE.BoxGeometry(p.w, p.h, p.d);
+            const m = new THREE.Matrix4().compose(
+                new THREE.Vector3(p.x || 0, p.y || 0, p.z || 0),
+                new THREE.Quaternion().setFromEuler(new THREE.Euler(p.rx || 0, p.ry || 0, p.rz || 0)),
+                new THREE.Vector3(1, 1, 1)
+            );
+            g.applyMatrix4(m);
+            geos.push(g.toNonIndexed());
+        }
+        if (!geos.length) return null;
+        const merged = mergeGeometries(geos, false);
+        for (const g of geos) g.dispose();
+        const mesh = new THREE.Mesh(merged, material);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        this._registerMesh(mesh, surface);
+        this.scene.add(mesh);
+        this._owned.push(mesh);
+        if (collideTop) this.colliders.push(collideTop);
+        return mesh;
+    },
+
+    /** Instanced mesh from transforms: [{x,y,z, ry, sx,sy,sz}] */
+    _instanced(geo, material, transforms, surface = 'metal', castShadow = true) {
+        const inst = new THREE.InstancedMesh(geo, material, transforms.length);
+        const m = new THREE.Matrix4();
+        const q = new THREE.Quaternion();
+        const e = new THREE.Euler();
+        for (let i = 0; i < transforms.length; i++) {
+            const t = transforms[i];
+            q.setFromEuler(e.set(t.rx || 0, t.ry || 0, t.rz || 0));
+            m.compose(
+                new THREE.Vector3(t.x, t.y, t.z),
+                q,
+                new THREE.Vector3(t.sx ?? 1, t.sy ?? 1, t.sz ?? 1)
+            );
+            inst.setMatrixAt(i, m);
+        }
+        inst.instanceMatrix.needsUpdate = true;
+        inst.castShadow = castShadow;
+        inst.receiveShadow = true;
+        this._registerMesh(inst, surface);
+        this.scene.add(inst);
+        this._owned.push(inst);
+        return inst;
+    },
+
+    /* ------------------------------------------------------------- */
+    /* Procedural detail textures                                    */
+    /* ------------------------------------------------------------- */
+    _detailCanvas(size, draw) {
+        const c = document.createElement('canvas');
+        c.width = c.height = size;
+        const ctx = c.getContext('2d');
+        draw(ctx, size);
+        const t = new THREE.CanvasTexture(c);
+        t.colorSpace = THREE.SRGBColorSpace;
+        t.anisotropy = 8;
+        t.needsUpdate = true;
+        return t;
+    },
+
+    _chainLinkTexture() {
+        if (this._chainTex) return this._chainTex;
+        this._chainTex = this._detailCanvas(128, (ctx, s) => {
+            ctx.clearRect(0, 0, s, s);
+            ctx.strokeStyle = 'rgba(196,206,216,0.95)';
+            ctx.lineWidth = 3;
+            const step = 16;
+            for (let i = -s; i < s * 2; i += step) {
+                ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i + s, s); ctx.stroke();
+                ctx.beginPath(); ctx.moveTo(i + s, 0); ctx.lineTo(i, s); ctx.stroke();
+            }
+        });
+        this._chainTex.wrapS = this._chainTex.wrapT = THREE.RepeatWrapping;
+        return this._chainTex;
+    },
+
+    _camoTexture() {
+        if (this._camoTex) return this._camoTex;
+        this._camoTex = this._detailCanvas(256, (ctx, s) => {
+            ctx.clearRect(0, 0, s, s);
+            const cols = ['#3c4a25', '#4f5e2e', '#2b3520', '#6a5a34'];
+            for (let i = 0; i < 90; i++) {
+                ctx.fillStyle = cols[i % cols.length];
+                const w = 22 + Math.random() * 46;
+                const h = 12 + Math.random() * 26;
+                ctx.beginPath();
+                ctx.ellipse(Math.random() * s, Math.random() * s, w, h, Math.random() * Math.PI, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            // punched holes so the net reads as fabric
+            ctx.globalCompositeOperation = 'destination-out';
+            for (let i = 0; i < 420; i++) {
+                ctx.beginPath();
+                ctx.arc(Math.random() * s, Math.random() * s, 1.6 + Math.random() * 3.4, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.globalCompositeOperation = 'source-over';
+        });
+        this._camoTex.wrapS = this._camoTex.wrapT = THREE.RepeatWrapping;
+        return this._camoTex;
+    },
+
+    _groundDecalTexture(kind) {
+        const key = 'decal_' + kind;
+        if (this[key]) return this[key];
+        const tex = this._detailCanvas(256, (ctx, s) => {
+            ctx.clearRect(0, 0, s, s);
+            if (kind === 'oil') {
+                for (let i = 0; i < 26; i++) {
+                    ctx.fillStyle = `rgba(10,9,8,${0.05 + Math.random() * 0.12})`;
+                    ctx.beginPath();
+                    ctx.ellipse(
+                        s / 2 + (Math.random() - 0.5) * 90,
+                        s / 2 + (Math.random() - 0.5) * 90,
+                        18 + Math.random() * 52, 12 + Math.random() * 34,
+                        Math.random() * Math.PI, 0, Math.PI * 2
+                    );
+                    ctx.fill();
+                }
+            } else if (kind === 'tracks') {
+                for (const off of [-34, 34]) {
+                    ctx.fillStyle = 'rgba(30,24,16,0.30)';
+                    for (let i = 0; i < 26; i++) {
+                        ctx.fillRect(s / 2 + off - 13 + Math.sin(i) * 3, i * 10, 26, 6);
+                    }
+                }
+            } else if (kind === 'cracks') {
+                ctx.strokeStyle = 'rgba(18,14,10,0.55)';
+                for (let i = 0; i < 16; i++) {
+                    ctx.lineWidth = 0.8 + Math.random() * 1.6;
+                    ctx.beginPath();
+                    let x = Math.random() * s;
+                    let y = Math.random() * s;
+                    ctx.moveTo(x, y);
+                    for (let k = 0; k < 5; k++) {
+                        x += (Math.random() - 0.5) * 60;
+                        y += (Math.random() - 0.5) * 60;
+                        ctx.lineTo(x, y);
+                    }
+                    ctx.stroke();
+                }
+            } else if (kind === 'helipad') {
+                ctx.strokeStyle = 'rgba(238,238,232,0.62)';
+                ctx.lineWidth = 12;
+                ctx.beginPath(); ctx.arc(s / 2, s / 2, s * 0.4, 0, Math.PI * 2); ctx.stroke();
+                ctx.fillStyle = 'rgba(238,238,232,0.66)';
+                ctx.fillRect(s * 0.34, s * 0.3, 18, s * 0.4);
+                ctx.fillRect(s * 0.62, s * 0.3, 18, s * 0.4);
+                ctx.fillRect(s * 0.34, s * 0.46, s * 0.34, 16);
+            } else if (kind === 'arrow') {
+                ctx.fillStyle = 'rgba(240,228,198,0.55)';
+                ctx.beginPath();
+                ctx.moveTo(s / 2, s * 0.18);
+                ctx.lineTo(s * 0.82, s * 0.62);
+                ctx.lineTo(s * 0.62, s * 0.62);
+                ctx.lineTo(s * 0.62, s * 0.86);
+                ctx.lineTo(s * 0.38, s * 0.86);
+                ctx.lineTo(s * 0.38, s * 0.62);
+                ctx.lineTo(s * 0.18, s * 0.62);
+                ctx.closePath();
+                ctx.fill();
+            }
+        });
+        this[key] = tex;
+        return tex;
+    },
+
+    /* ------------------------------------------------------------- */
+    /* Detail pass: fortifications, verticality, fences, clutter      */
+    /* ------------------------------------------------------------- */
+    _buildDetail() {
+        this._buildSandbagEmplacements();
+        this._buildWatchtower(-25, -25);
+        this._buildScaffold(23, 22);
+        this._buildFences();
+        this._buildCamoNets();
+        this._buildPipes();
+        this._buildClutter();
+        this._buildWreck(13, 28, 0.34);
+        this._buildWreck(-27, 12, -1.2);
+        this._buildGroundDetail();
+        this._decorateContainers();
+        this._decorateCornerTowers();
+    },
+
+    /** Three-course sandbag walls as a single instanced draw call. */
+    _buildSandbagEmplacements() {
+        const runs = [
+            { x: -12.5, z: 8.5, ry: 0.42, len: 9 },
+            { x: 12.5, z: -8.5, ry: -0.42, len: 9 },
+            { x: -5.5, z: -30.5, ry: 0.08, len: 11 },
+            { x: 5.5, z: 30.5, ry: -0.08, len: 11 },
+            { x: -25, z: -18.5, ry: 1.15, len: 7 },
+            { x: 27.5, z: -14, ry: -1.05, len: 7 }
+        ];
+        const bagGeo = new THREE.SphereGeometry(0.42, 8, 6);
+        const transforms = [];
+        for (const run of runs) {
+            const courses = 3;
+            const count = Math.max(4, Math.round(run.len / 0.72));
+            for (let c = 0; c < courses; c++) {
+                for (let i = 0; i < count; i++) {
+                    const t = (i / (count - 1) - 0.5) * run.len;
+                    const jitter = (Math.random() - 0.5) * 0.09;
+                    const zOff = c % 2 ? 0.14 : 0;
+                    transforms.push({
+                        x: run.x + Math.cos(run.ry) * t + Math.sin(run.ry) * zOff + jitter,
+                        y: 0.26 + c * 0.4,
+                        z: run.z - Math.sin(run.ry) * t + Math.cos(run.ry) * zOff + jitter,
+                        ry: run.ry + (Math.random() - 0.5) * 0.22,
+                        rz: (Math.random() - 0.5) * 0.1,
+                        sx: 1.18 + Math.random() * 0.12,
+                        sy: 0.62 + Math.random() * 0.08,
+                        sz: 0.86 + Math.random() * 0.1
+                    });
+                }
+            }
+            this.obbs.push(makeOBB(run.x, run.z, run.len / 2 + 0.1, 0.52, 0, 1.28, run.ry));
+            this.contactBlob(run.x, run.z, run.len * 0.42, 0.34);
+        }
+        this._instanced(bagGeo, this.MATS.sandbag, transforms, 'sand');
+    },
+
+    /** Detailed watchtower: legs, bracing, platform, parapet, roof, light. */
+    _buildWatchtower(x, z) {
+        const h = 5.6;
+        const half = 1.7;
+        const metal = [];
+        // legs + cross bracing
+        for (const sx of [-1, 1]) {
+            for (const sz of [-1, 1]) {
+                metal.push({ w: 0.2, h, d: 0.2, x: sx * half, y: h / 2, z: sz * half });
+                this.obbs.push(makeOBB(x + sx * half, z + sz * half, 0.16, 0.16, 0, h, 0));
+            }
+        }
+        for (let i = 0; i < 3; i++) {
+            const y = 1.0 + i * 1.55;
+            metal.push({ w: half * 2, h: 0.09, d: 0.09, x: 0, y, z: half });
+            metal.push({ w: half * 2, h: 0.09, d: 0.09, x: 0, y, z: -half });
+            metal.push({ w: 0.09, h: 0.09, d: half * 2, x: half, y, z: 0 });
+            metal.push({ w: 0.09, h: 0.09, d: half * 2, x: -half, y, z: 0 });
+            // diagonal braces on two faces
+            metal.push({ w: half * 2.6, h: 0.07, d: 0.07, x: 0, y: y + 0.7, z: half, rz: 0.62 });
+            metal.push({ w: half * 2.6, h: 0.07, d: 0.07, x: -half, y: y + 0.7, z: 0, rx: 0.62, ry: Math.PI / 2 });
+        }
+        // platform frame + deck
+        metal.push({ w: half * 2 + 0.9, h: 0.18, d: half * 2 + 0.9, x: 0, y: h, z: 0 });
+        // railing posts + rails
+        for (const sx of [-1, 1]) {
+            for (const sz of [-1, 1]) {
+                metal.push({ w: 0.08, h: 1.05, d: 0.08, x: sx * (half + 0.4), y: h + 0.5, z: sz * (half + 0.4) });
+            }
+        }
+        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            metal.push({
+                w: dz ? 0.07 : half * 2 + 0.8, h: 0.07, d: dz ? half * 2 + 0.8 : 0.07,
+                x: dx * (half + 0.4), y: h + 0.95, z: dz * (half + 0.4)
+            });
+        }
+        // roof posts + roof
+        for (const sx of [-1, 1]) {
+            for (const sz of [-1, 1]) {
+                metal.push({ w: 0.08, h: 1.5, d: 0.08, x: sx * (half + 0.3), y: h + 1.9, z: sz * (half + 0.3) });
+            }
+        }
+        const tower = this._staticParts(metal, this.MATS.paintedMetal, 'metal');
+        tower.position.set(x, 0, z);
+
+        this._staticParts([
+            { w: half * 2 + 1.5, h: 0.14, d: half * 2 + 1.5, x: 0, y: h + 2.7, z: 0 },
+            { w: half * 2 + 1.9, h: 0.08, d: half * 2 + 1.9, x: 0, y: h + 2.6, z: 0 }
+        ], this.MATS.crate, 'wood').position.set(x, 0, z);
+
+        // deck (walkable if someone gets up there)
+        const deck = new THREE.Mesh(new THREE.BoxGeometry(half * 2, 0.16, half * 2), this.MATS.crate);
+        deck.position.set(x, h + 0.02, z);
+        this._registerMesh(deck, 'wood');
+        this.scene.add(deck);
+        this._owned.push(deck);
+        this.obbs.push(makeOBB(x, z, half, half, h - 0.08, h + 0.1, 0));
+
+        // parapet sandbags + searchlight housing
+        const bags = [];
+        for (let i = 0; i < 14; i++) {
+            const t = (i / 13 - 0.5) * (half * 2 + 0.6);
+            bags.push({ x: x + t, y: h + 0.28, z: z + half + 0.35, ry: 0, sx: 1.15, sy: 0.6, sz: 0.85 });
+            if (i < 12) bags.push({ x: x + half + 0.35, y: h + 0.28, z: z + (i / 11 - 0.5) * (half * 2), ry: Math.PI / 2, sx: 1.15, sy: 0.6, sz: 0.85 });
+        }
+        this._instanced(new THREE.SphereGeometry(0.42, 8, 6), this.MATS.sandbag, bags, 'sand');
+
+        const lampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.14, 0.3, 8), this.MATS.gunmetal);
+        lampBase.position.set(x + 0.9, h + 0.95, z - 1.0);
+        this.scene.add(lampBase);
+        this._owned.push(lampBase);
+        const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.3, 0.3, 12), this.MATS.lampCool);
+        lens.position.set(x + 0.9, h + 1.15, z - 1.0);
+        lens.rotation.x = 0.35;
+        this.scene.add(lens);
+        this._owned.push(lens);
+
+        this.contactBlob(x, z, 2.6, 0.42);
+    },
+
+    /** Two-storey scaffold with ramp access — vertical play in the NE quadrant. */
+    _buildScaffold(x, z) {
+        const w = 7;
+        const d = 7;
+        const hLow = 2.6;
+        this.addBox(x, 0, z, w, hLow, d, this.MATS.concrete, 'concrete');
+        // upper deck on half of it
+        const hHigh = 5.0;
+        this.addBox(x - 1.4, hLow, z - 1.4, w - 3, hHigh - hLow, d - 3, this.MATS.wall, 'stone');
+        // ramp from the south
+        this.addRamp(x, z - 7.6, 4.6, 9, hLow, 'z+');
+        // railings + scaffold poles
+        const parts = [];
+        for (const [sx, sz] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+            parts.push({ w: 0.12, h: hLow + 1.1, d: 0.12, x: sx * (w / 2), y: (hLow + 1.1) / 2, z: sz * (d / 2) });
+        }
+        for (const sz of [-1, 1]) {
+            parts.push({ w: w, h: 0.09, d: 0.09, x: 0, y: hLow + 1.0, z: sz * (d / 2) });
+        }
+        parts.push({ w: 0.09, h: 0.09, d: d, x: w / 2, y: hLow + 1.0, z: 0 });
+        parts.push({ w: 0.09, h: 0.09, d: d, x: -w / 2, y: hLow + 1.0, z: 0 });
+        // upper deck railing
+        for (const sz of [-1, 1]) {
+            parts.push({ w: w - 3, h: 0.09, d: 0.09, x: -1.4, y: hHigh + 1.0, z: sz * ((d - 3) / 2) - 1.4 });
+        }
+        this._staticParts(parts, this.MATS.paintedMetal, 'metal').position.set(x, 0, z);
+
+        // hazard stripes on the ramp edge
+        const stripe = new THREE.Mesh(new THREE.BoxGeometry(4.7, 0.1, 0.4), this.MATS.paintStripe);
+        stripe.position.set(x, hLow + 0.05, z - 7.4);
+        this.scene.add(stripe);
+        this._owned.push(stripe);
+
+        const bags = [];
+        for (let i = 0; i < 10; i++) {
+            bags.push({ x: x - 3.2 + i * 0.72, y: hLow + 0.28, z: z - 3.2, ry: 0, sx: 1.12, sy: 0.6, sz: 0.85 });
+        }
+        this._instanced(new THREE.SphereGeometry(0.42, 8, 6), this.MATS.sandbag, bags, 'sand');
+        this.contactBlob(x, z, 4.4, 0.4);
+    },
+
+    _buildFences() {
+        const tex = this._chainLinkTexture();
+        const mat = new THREE.MeshStandardMaterial({
+            map: tex, transparent: false, alphaTest: 0.4, side: THREE.DoubleSide,
+            metalness: 0.45, roughness: 0.65, color: 0xaab4c0
+        });
+        const runs = [
+            { x1: -20, z1: -41.2, x2: 20, z2: -41.2 },
+            { x1: -41.2, z1: -20, x2: -41.2, z2: 20 }
+        ];
+        const posts = [];
+        for (const run of runs) {
+            const dx = run.x2 - run.x1;
+            const dz = run.z2 - run.z1;
+            const len = Math.hypot(dx, dz);
+            const ang = Math.atan2(dz, dx);
+            const panel = new THREE.Mesh(new THREE.PlaneGeometry(len, 2.4), mat);
+            panel.position.set((run.x1 + run.x2) / 2, 1.25, (run.z1 + run.z2) / 2);
+            panel.rotation.y = -ang;
+            panel.receiveShadow = false;
+            this.scene.add(panel);
+            this._owned.push(panel);
+            // solid chain-link: thin AABB along the run
+            if (Math.abs(dx) > Math.abs(dz)) {
+                this.colliders.push(makeAABB((run.x1 + run.x2) / 2, (run.z1 + run.z2) / 2, Math.abs(dx) / 2, 0.1, 0, 2.6));
+            } else {
+                this.colliders.push(makeAABB((run.x1 + run.x2) / 2, (run.z1 + run.z2) / 2, 0.1, Math.abs(dz) / 2, 0, 2.6));
+            }
+            const segs = Math.round(len / 3);
+            for (let i = 0; i <= segs; i++) {
+                const t = i / segs;
+                posts.push({ x: run.x1 + dx * t, y: 1.3, z: run.z1 + dz * t });
+            }
+            // top rail
+            const railGeo = new THREE.CylinderGeometry(0.045, 0.045, len, 6);
+            railGeo.rotateZ(Math.PI / 2);
+            const rail = new THREE.Mesh(railGeo, this.MATS.paintedMetal);
+            rail.rotation.y = -ang;
+            rail.position.set((run.x1 + run.x2) / 2, 2.5, (run.z1 + run.z2) / 2);
+            this.scene.add(rail);
+            this._owned.push(rail);
+        }
+        this._instanced(new THREE.CylinderGeometry(0.06, 0.06, 2.6, 6), this.MATS.paintedMetal, posts, 'metal');
+    },
+
+    _buildCamoNets() {
+        const tex = this._camoTexture();
+        const mat = new THREE.MeshStandardMaterial({
+            map: tex, transparent: false, alphaTest: 0.32, side: THREE.DoubleSide,
+            roughness: 0.95, color: 0x93a06a
+        });
+        const nets = [
+            { x: -16, y: 3.3, z: 17, w: 8.5, h: 5.5, rx: -0.16, ry: 0.25 },
+            { x: 6.5, y: 3.0, z: 23.5, w: 6.5, h: 4.5, rx: -0.2, ry: -0.3 },
+            { x: -24.5, y: 2.4, z: -21, w: 5.5, h: 4.2, rx: -0.12, ry: 0.9 }
+        ];
+        for (const n of nets) {
+            const geo = new THREE.PlaneGeometry(n.w, n.h, 8, 6);
+            // sag the middle so it hangs like fabric
+            const pos = geo.attributes.position;
+            for (let i = 0; i < pos.count; i++) {
+                const x = pos.getX(i);
+                const y = pos.getY(i);
+                pos.setZ(i, Math.sin((x / n.w + 0.5) * Math.PI) * Math.sin((y / n.h + 0.5) * Math.PI) * 0.45);
+            }
+            geo.computeVertexNormals();
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.position.set(n.x, n.y, n.z);
+            mesh.rotation.set(n.rx, n.ry, 0);
+            mesh.castShadow = false;
+            mesh.receiveShadow = true;
+            this.scene.add(mesh);
+            this._owned.push(mesh);
+
+            // poles
+            const poles = [];
+            for (const sx of [-0.5, 0.5]) {
+                poles.push({ x: n.x + sx * n.w * 0.9, y: n.y - n.h * 0.42, z: n.z + (sx > 0 ? 0.6 : -0.6), cyl: { r: 0.05, h: n.h * 1.1, seg: 6 } });
+            }
+            this._staticParts(poles, this.MATS.paintedMetal, 'metal');
+        }
+    },
+
+    _buildPipes() {
+        const parts = [];
+        // horizontal runs along the archway pillars and shop back walls
+        const runs = [
+            { x: -8.5, z: 1.8, len: 3.2, y: 1.0, ry: Math.PI / 2 },
+            { x: 8.5, z: 1.8, len: 3.2, y: 1.0, ry: Math.PI / 2 },
+            { x: -8.5, z: 1.8, len: 3.2, y: 1.7, ry: Math.PI / 2 },
+            { x: 8.5, z: 1.8, len: 3.2, y: 1.7, ry: Math.PI / 2 },
+            { x: -29.4, z: -8.0, len: 8.0, y: 2.2, ry: 0 },
+            { x: 29.4, z: 8.0, len: 8.0, y: 2.2, ry: 0 }
+        ];
+        for (const r of runs) {
+            parts.push({ x: r.x, y: r.y, z: r.z, cyl: { r: 0.11, h: r.len, seg: 8 }, rx: Math.PI / 2, rz: 0, ry: r.ry });
+            // brackets
+            parts.push({ w: 0.16, h: 0.1, d: 0.1, x: r.x, y: r.y - 0.16, z: r.z });
+        }
+        // vertical risers with valve wheels
+        for (const [vx, vz] of [[-8.1, 2.2], [8.1, 2.2], [-30.3, -4], [30.3, 4]]) {
+            parts.push({ x: vx, y: 1.2, z: vz, cyl: { r: 0.1, h: 2.4, seg: 8 } });
+            parts.push({ x: vx + 0.14, y: 2.1, z: vz, cyl: { r: 0.18, h: 0.05, seg: 10 }, rz: Math.PI / 2 });
+        }
+        this._staticParts(parts, this.MATS.rustMetal, 'metal');
+        // flanges / bolts accents
+        const flanges = [];
+        for (const r of runs) {
+            flanges.push({ x: r.x, y: r.y, z: r.z, cyl: { r: 0.14, h: 0.14, seg: 8 }, rx: Math.PI / 2, ry: r.ry });
+        }
+        this._staticParts(flanges, this.MATS.gunmetal, 'metal');
+    },
+
+    _buildClutter() {
+        const rockMat = this.MATS.concrete;
+        const ammo = [];
+        const cans = [];
+        const bottles = [];
+        const crates = [];
+
+        const spots = [
+            [-13, 19.5], [-11.5, 20.5], [17.5, 15.5], [-19, -15.5], [20, -16],
+            [7, 24], [-8, 25.5], [13, -24], [-13, -26], [24, 6]
+        ];
+        for (const [x, z] of spots) {
+            ammo.push({ x, y: 0.19, z, ry: Math.random() * Math.PI, sx: 1, sy: 1, sz: 1 });
+        }
+        this._instanced(new THREE.BoxGeometry(0.78, 0.36, 0.42), this.MATS.oliveGun || this.MATS.paintedMetal, ammo, 'metal');
+
+        for (let i = 0; i < 16; i++) {
+            const a = Math.random() * Math.PI * 2;
+            const r = 8 + Math.random() * 26;
+            cans.push({ x: Math.cos(a) * r, y: 0.21, z: Math.sin(a) * r, ry: Math.random() * Math.PI });
+        }
+        this._instanced(new THREE.BoxGeometry(0.34, 0.42, 0.16), this.MATS.paintStripe, cans, 'metal');
+
+        for (let i = 0; i < 9; i++) {
+            bottles.push({ x: -18 + Math.random() * 2.4, y: 0.42, z: 14 + Math.random() * 3.2, rz: Math.PI / 2 });
+        }
+        this._instanced(new THREE.CylinderGeometry(0.17, 0.17, 0.85, 10), this.MATS.gunmetal, bottles, 'metal');
+
+        for (let i = 0; i < 10; i++) {
+            crates.push({
+                x: -26 + Math.random() * 3.4, y: 0.24, z: -22 + Math.random() * 3.4,
+                ry: Math.random() * Math.PI, sx: 0.8 + Math.random() * 0.5, sy: 0.7 + Math.random() * 0.6, sz: 0.8 + Math.random() * 0.5
+            });
+        }
+        this._instanced(new THREE.BoxGeometry(0.6, 0.45, 0.6), this.MATS.crate, crates, 'wood');
+
+        // cable coils
+        const coils = [];
+        for (let i = 0; i < 6; i++) {
+            const a = Math.random() * Math.PI * 2;
+            const r = 12 + Math.random() * 18;
+            coils.push({ x: Math.cos(a) * r, y: 0.09, z: Math.sin(a) * r, rx: Math.PI / 2, ry: Math.random() });
+        }
+        this._instanced(new THREE.TorusGeometry(0.42, 0.07, 6, 14), this.MATS.cable, coils, 'metal', false);
+
+        // rubble piles around the perimeter
+        const rubble = [];
+        const rockGeo = new THREE.IcosahedronGeometry(0.26, 0);
+        for (let i = 0; i < 70; i++) {
+            const a = Math.random() * Math.PI * 2;
+            const r = 14 + Math.random() * 27;
+            rubble.push({
+                x: Math.cos(a) * r, y: 0.06 + Math.random() * 0.1, z: Math.sin(a) * r,
+                rx: Math.random() * 3, ry: Math.random() * 3, rz: Math.random() * 3,
+                sx: 0.7 + Math.random() * 1.6, sy: 0.5 + Math.random(), sz: 0.7 + Math.random() * 1.6
+            });
+        }
+        this._instanced(rockGeo, rockMat, rubble, 'stone', false);
+
+        // tarpaulins over crates (soft draped planes)
+        const tarpMat = new THREE.MeshStandardMaterial({ color: 0x6b6a4f, roughness: 0.98, side: THREE.DoubleSide });
+        for (const [x, z, ry] of [[-3, -7, 0.4], [6, 22, -0.3], [9.5, -12, 0.6]]) {
+            const geo = new THREE.PlaneGeometry(2.4, 2.4, 6, 6);
+            const pos = geo.attributes.position;
+            for (let i = 0; i < pos.count; i++) {
+                const px = pos.getX(i);
+                const py = pos.getY(i);
+                pos.setZ(i, Math.abs(Math.sin(px * 1.6)) * 0.14 + Math.abs(Math.cos(py * 1.6)) * 0.14);
+            }
+            geo.computeVertexNormals();
+            const m = new THREE.Mesh(geo, tarpMat);
+            m.rotation.set(-Math.PI / 2 + 0.12, ry, 0);
+            m.position.set(x, 1.5, z);
+            this.scene.add(m);
+            this._owned.push(m);
+        }
+    },
+
+    /** Derelict technical: chassis, roll cage, wheels, rusted panels. */
+    _buildWreck(x, z, ry) {
+        const metal = [];
+        const dark = [];
+        const rust = [];
+        // chassis + body
+        metal.push({ w: 2.1, h: 0.42, d: 4.5, x: 0, y: 0.72, z: 0 });
+        metal.push({ w: 2.02, h: 0.5, d: 1.7, x: 0, y: 1.15, z: -0.5 });     // hood
+        metal.push({ w: 2.0, h: 0.72, d: 1.5, x: 0, y: 1.28, z: 0.85 });      // cabin base
+        metal.push({ w: 1.94, h: 0.16, d: 1.55, x: 0, y: 1.68, z: 0.85 });    // roof
+        metal.push({ w: 2.16, h: 0.18, d: 0.22, x: 0, y: 0.62, z: -2.3 });    // bumper
+        metal.push({ w: 2.16, h: 0.16, d: 0.2, x: 0, y: 0.62, z: 2.25 });
+        // roll cage
+        for (const sx of [-1, 1]) {
+            metal.push({ w: 0.08, h: 0.7, d: 0.08, x: sx * 0.9, y: 1.85, z: 0.2 });
+            metal.push({ w: 0.08, h: 0.08, d: 1.4, x: sx * 0.9, y: 2.18, z: 0.8 });
+        }
+        metal.push({ w: 1.9, h: 0.08, d: 0.08, x: 0, y: 2.18, z: 0.15 });
+        // wheels
+        for (const sx of [-1, 1]) {
+            for (const sz of [-1.5, 1.6]) {
+                dark.push({ cyl: { r: 0.46, h: 0.3, seg: 12 }, x: sx * 1.02, y: 0.46, z: sz, rz: Math.PI / 2 });
+            }
+        }
+        // rusted panels + door seams
+        rust.push({ w: 2.12, h: 0.3, d: 1.9, x: 0, y: 0.82, z: 1.0 });
+        rust.push({ w: 2.06, h: 0.2, d: 0.9, x: 0, y: 1.0, z: -1.4 });
+        // exhaust + jerry can on the roof
+        metal.push({ cyl: { r: 0.06, h: 0.7, seg: 6 }, x: 0.8, y: 0.5, z: 2.2, rx: Math.PI / 2 });
+        dark.push({ w: 0.3, h: 0.42, d: 0.2, x: -0.5, y: 1.95, z: 1.2 });
+
+        const body = this._staticParts(metal, this.MATS.paintedMetal, 'metal');
+        body.position.set(x, 0, z);
+        body.rotation.y = ry;
+        const wheels = this._staticParts(dark, this.MATS.rubber, 'metal');
+        wheels.position.set(x, 0, z);
+        wheels.rotation.y = ry;
+        const rustMesh = this._staticParts(rust, this.MATS.rustMetal, 'metal');
+        rustMesh.position.set(x, 0, z);
+        rustMesh.rotation.y = ry;
+
+        this.obbs.push(makeOBB(x, z, 1.15, 2.4, 0, 1.9, ry));
+        this.contactBlob(x, z, 2.6, 0.45);
+    },
+
+    _buildGroundDetail() {
+        const decals = [
+            { kind: 'helipad', x: 0, z: 2, size: 12, rot: 0, opacity: 0.85 },
+            { kind: 'oil', x: -14.5, z: 16.5, size: 7, rot: 0.4, opacity: 0.6 },
+            { kind: 'oil', x: 16.5, z: -16.5, size: 6, rot: -0.7, opacity: 0.55 },
+            { kind: 'tracks', x: -2, z: 26, size: 16, rot: 0.05, opacity: 0.5 },
+            { kind: 'tracks', x: 14, z: -28, size: 14, rot: 1.2, opacity: 0.45 },
+            { kind: 'cracks', x: -22, z: 4, size: 12, rot: 0.3, opacity: 0.7 },
+            { kind: 'cracks', x: 22, z: -2, size: 11, rot: -0.5, opacity: 0.65 },
+            { kind: 'arrow', x: -26, z: -4, size: 4.5, rot: 2.4, opacity: 0.7 },
+            { kind: 'arrow', x: 26, z: 4, size: 4.5, rot: 0.7, opacity: 0.7 }
+        ];
+        for (const d of decals) {
+            const tex = this._groundDecalTexture(d.kind);
+            const mat = new THREE.MeshBasicMaterial({
+                map: tex, transparent: true, opacity: d.opacity, depthWrite: false,
+                polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
+            });
+            const mesh = new THREE.Mesh(new THREE.PlaneGeometry(d.size, d.size), mat);
+            mesh.rotation.set(-Math.PI / 2, 0, d.rot);
+            mesh.position.set(d.x, 0.014 + Math.random() * 0.004, d.z);
+            mesh.renderOrder = 1;
+            this.scene.add(mesh);
+            this._owned.push(mesh);
+        }
+    },
+
+    _decorateContainers() {
+        const containers = [
+            { x: -15, z: -18, ry: 0.25, len: 6.4 },
+            { x: 15, z: 18, ry: -0.25, len: 6.4 },
+            { x: 17, z: -18, ry: 0, len: 6.4 }
+        ];
+        for (const c of containers) {
+            const parts = [];
+            // corrugation ribs on the two long faces (x = ±1.42, spread along z)
+            for (let i = -6; i <= 6; i++) {
+                parts.push({ w: 0.06, h: 2.4, d: 0.07, x: 1.42, y: 1.35, z: i * 0.48 });
+                parts.push({ w: 0.06, h: 2.4, d: 0.07, x: -1.42, y: 1.35, z: i * 0.48 });
+            }
+            // roof lip + corner castings
+            parts.push({ w: 2.95, h: 0.1, d: 6.55, x: 0, y: 2.74, z: 0 });
+            for (const sz of [-1, 1]) {
+                for (const sx of [-1, 1]) {
+                    parts.push({ w: 0.22, h: 0.22, d: 0.22, x: sx * 1.34, y: 2.62, z: sz * 3.12 });
+                }
+            }
+            // door frame + handles on one end
+            parts.push({ w: 2.7, h: 0.09, d: 0.09, x: 0, y: 2.62, z: 3.24 });
+            parts.push({ w: 2.7, h: 0.09, d: 0.09, x: 0, y: 0.12, z: 3.24 });
+            parts.push({ w: 0.07, h: 2.5, d: 0.07, x: -0.7, y: 1.35, z: 3.26 });
+            parts.push({ w: 0.07, h: 2.5, d: 0.07, x: 0.7, y: 1.35, z: 3.26 });
+            parts.push({ w: 0.08, h: 0.5, d: 0.08, x: 0.35, y: 1.3, z: 3.34 });
+            const deco = this._staticParts(parts, this.MATS.gunmetal, 'metal');
+            deco.position.set(c.x, 0, c.z);
+            deco.rotation.y = c.ry;
+        }
+    },
+
+    _decorateCornerTowers() {
+        const corners = [[-33, -33], [33, -33], [-33, 33], [33, 33]];
+        for (const [x, z] of corners) {
+            const parts = [];
+            // roof slab + railing
+            parts.push({ w: 7.4, h: 0.22, d: 7.4, x: 0, y: 6.6, z: 0 });
+            for (const sx of [-1, 1]) {
+                for (const sz of [-1, 1]) {
+                    parts.push({ w: 0.1, h: 1.1, d: 0.1, x: sx * 3.4, y: 7.2, z: sz * 3.4 });
+                }
+            }
+            parts.push({ w: 6.9, h: 0.08, d: 0.08, x: 0, y: 7.7, z: 3.4 });
+            parts.push({ w: 6.9, h: 0.08, d: 0.08, x: 0, y: 7.7, z: -3.4 });
+            parts.push({ w: 0.08, h: 0.08, d: 6.9, x: 3.4, y: 7.7, z: 0 });
+            // ladder on the inner face
+            for (let i = 0; i < 12; i++) {
+                parts.push({ w: 1.0, h: 0.06, d: 0.06, x: 0, y: 0.9 + i * 0.55, z: -3.6 });
+            }
+            parts.push({ w: 0.07, h: 6.6, d: 0.07, x: -0.55, y: 3.3, z: -3.6 });
+            parts.push({ w: 0.07, h: 6.6, d: 0.07, x: 0.55, y: 3.3, z: -3.6 });
+            const decor = this._staticParts(parts, this.MATS.paintedMetal, 'metal');
+            decor.position.set(x, 0, z);
+            decor.rotation.y = z > 0 ? 0 : Math.PI;
+        }
+    },
+
     buildDust() {
         if (this.dust) return;
         const count = 500;
@@ -896,6 +1578,63 @@ export const World = {
         if (!this.blocked(pos.x, pos.z + dz, feetY, rad)) pos.z += dz;
         else hit = true;
         return hit;
+    },
+
+    /** Nearest free standing point around (x,z) — used to escape geometry. */
+    nearestFree(x, z, feetY, rad = 0.42) {
+        for (let r = 0.4; r <= 3.6; r += 0.4) {
+            for (let i = 0; i < 12; i++) {
+                const a = (i / 12) * Math.PI * 2 + r * 0.7;
+                const nx = x + Math.cos(a) * r;
+                const nz = z + Math.sin(a) * r;
+                if (!this.blocked(nx, nz, feetY, rad)) return { x: nx, z: nz };
+            }
+        }
+        return null;
+    },
+
+    /**
+     * Hard guarantee that an actor never ends a frame inside solid geometry.
+     *
+     * 1) If the body volume overlaps a solid whose top is within step range,
+     *    lift the actor onto that surface (standing up on a crate/walkway).
+     * 2) Otherwise, if the actor is still blocked, slide out to the nearest
+     *    free point so nobody can ever get welded into a prop.
+     *
+     * `pos` is the EYE position; `eyeH` converts it to the feet height.
+     */
+    unstick(pos, eyeH, rad = 0.42, bodyH = 1.8) {
+        let feet = pos.y - eyeH;
+        let lift = -Infinity;
+        const climbLimit = feet + 1.25;
+        const consider = (minY, maxY, inside) => {
+            if (!inside) return;
+            if (maxY <= feet + 0.02) return;              // already on or above it
+            if (minY > feet + bodyH * 0.5) return;        // ceiling, not a floor
+            if (maxY > climbLimit) return;                // wall too tall to climb
+            lift = Math.max(lift, maxY);
+        };
+        for (const c of this.colliders) {
+            const inside = pos.x + rad > c.minX && pos.x - rad < c.maxX &&
+                pos.z + rad > c.minZ && pos.z - rad < c.maxZ;
+            consider(c.minY, c.maxY, inside);
+        }
+        for (const o of this.obbs) {
+            consider(o.minY, o.maxY, this._insideOBB(o, pos.x, pos.z, rad));
+        }
+        if (lift > feet + 0.02) {
+            pos.y = lift + eyeH;
+            return true;
+        }
+        if (this.blocked(pos.x, pos.z, feet, rad)) {
+            const escape = this.nearestFree(pos.x, pos.z, feet, rad);
+            if (escape) {
+                pos.x = escape.x;
+                pos.z = escape.z;
+                return true;
+            }
+        }
+        return false;
     },
 
     /**

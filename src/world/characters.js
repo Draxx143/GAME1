@@ -12,6 +12,7 @@
  */
 
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { disposeTexture, disposeMaterial, disposeObject3D } from '../core/utils.js';
 import { MATS } from './materials.js';
 
@@ -65,6 +66,93 @@ function visorMaterial(hex) {
         VISOR_CACHE.set(hex, m);
     }
     return m;
+}
+
+/* ------------------------------------------------------------------ */
+/* Camouflage textures (cached per base colour)                       */
+/* ------------------------------------------------------------------ */
+const CAMO_CACHE = new Map();
+
+function camoTexture(hex) {
+    let tex = CAMO_CACHE.get(hex);
+    if (tex) return tex;
+    const base = new THREE.Color(hex);
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = `#${base.getHexString()}`;
+    ctx.fillRect(0, 0, 128, 128);
+
+    // two lighter and two darker blotch tones around the base colour
+    const tones = [0.72, 1.28, 0.55, 1.45].map((k) => {
+        const col = base.clone();
+        col.multiplyScalar(k);
+        return `#${col.getHexString()}`;
+    });
+    for (let i = 0; i < 56; i++) {
+        ctx.fillStyle = tones[i % tones.length];
+        ctx.beginPath();
+        const w = 8 + Math.random() * 26;
+        const h = 5 + Math.random() * 16;
+        ctx.ellipse(Math.random() * 128, Math.random() * 128, w, h, Math.random() * Math.PI, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    // fine speckle for fabric noise
+    for (let i = 0; i < 900; i++) {
+        ctx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.07)';
+        ctx.fillRect(Math.random() * 128, Math.random() * 128, 1.5, 1.5);
+    }
+    // dirt gradient near the bottom (boots/mud splashes read darker)
+    const grad = ctx.createLinearGradient(0, 0, 0, 128);
+    grad.addColorStop(0, 'rgba(0,0,0,0)');
+    grad.addColorStop(1, 'rgba(28,20,12,0.22)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 128);
+
+    tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(2, 2);
+    tex.anisotropy = 4;
+    CAMO_CACHE.set(hex, tex);
+    return tex;
+}
+
+/* ------------------------------------------------------------------ */
+/* Merged gear geometry (cached per class + material group)           */
+/* ------------------------------------------------------------------ */
+const MERGED_CACHE = new Map();
+
+function mergedParts(key, parts) {
+    let g = MERGED_CACHE.get(key);
+    if (g) return g;
+    const geos = [];
+    for (const p of parts) {
+        const src = p.cyl ? cyl(p.cyl.r, p.cyl.rb ?? p.cyl.r, p.cyl.h, p.cyl.seg || 8) : box(p.w, p.h, p.d);
+        const cloned = src.clone();
+        const m = new THREE.Matrix4().compose(
+            new THREE.Vector3(p.x || 0, p.y || 0, p.z || 0),
+            new THREE.Quaternion().setFromEuler(new THREE.Euler(p.rx || 0, p.ry || 0, p.rz || 0)),
+            new THREE.Vector3(1, 1, 1)
+        );
+        cloned.applyMatrix4(m);
+        geos.push(cloned.toNonIndexed());
+    }
+    g = mergeGeometries(geos, false);
+    for (const x of geos) x.dispose();
+    MERGED_CACHE.set(key, g);
+    return g;
+}
+
+/** One draw call per material group keeps the detail cheap. */
+function addMerged(parent, key, parts, material, tag = 'body') {
+    if (!parts || !parts.length) return null;
+    const mesh = new THREE.Mesh(mergedParts(key, parts), material);
+    mesh.castShadow = true;
+    mesh.receiveShadow = false;
+    mesh.userData.part = tag;
+    parent.add(mesh);
+    return mesh;
 }
 
 const SHARED = {
@@ -204,136 +292,275 @@ const CLASS_KIT = {
  * @param {boolean} hasLaser  marksman laser sight
  * @param {string} cls        trooper | rusher | heavy | marksman | operator | boss
  */
+/**
+ * Blueprint: every class is described once as a list of box/cylinder parts,
+ * merged per material into a handful of geometries (cached per class). The
+ * result is CoD-grade gear detail at ~15 draw calls per operator instead of 35
+ * separate boxes.
+ */
+const RIG_CACHE = new Map();
+
+function bucketsOf(prefix, buckets) {
+    const out = {};
+    for (const key of Object.keys(buckets)) {
+        const parts = buckets[key];
+        out[key] = parts && parts.length ? mergedParts(`${prefix}|${key}`, parts) : null;
+    }
+    return out;
+}
+
+function rigBlueprint(cls, kit) {
+    let bp = RIG_CACHE.get(cls);
+    if (bp) return bp;
+
+    const P = { armor: [], dark: [], strap: [], plate: [], metal: [], visor: [] };
+    const H = { armor: [], dark: [], strap: [], plate: [], metal: [], visor: [] };
+
+    /* ---------------- torso ---------------- */
+    P.armor.push({ w: 0.56, h: 0.62, d: 0.32, x: 0, y: 0.34, z: 0 });
+    P.armor.push({ w: 0.62, h: 0.13, d: 0.34, x: 0, y: 0.57, z: 0.01 });
+    P.dark.push({ w: 0.5, h: 0.2, d: 0.29, x: 0, y: 0.02, z: 0 });
+    P.dark.push({ w: 0.34, h: 0.18, d: 0.24, x: 0, y: -0.09, z: 0 });
+    P.dark.push({ cyl: { r: 0.1, h: 0.13, seg: 8 }, x: 0, y: 0.64, z: 0 });
+
+    /* ---------------- belt & webbing ---------------- */
+    P.strap.push({ w: 0.53, h: 0.09, d: 0.33, x: 0, y: 0.03, z: 0 });
+    P.metal.push({ w: 0.07, h: 0.05, d: 0.03, x: 0, y: 0.03, z: -0.2 });
+    for (const side of [-1, 1]) {
+        P.strap.push({ w: 0.12, h: 0.38, d: 0.32, x: side * 0.19, y: 0.44, z: 0, rz: -side * 0.07 });
+    }
+
+    if (kit.chestPlate) {
+        P.plate.push({ w: 0.38, h: 0.34, d: 0.06, x: 0, y: 0.41, z: -0.185 });
+        P.plate.push({ w: 0.36, h: 0.3, d: 0.06, x: 0, y: 0.4, z: 0.185 });
+        P.plate.push({ w: 0.06, h: 0.28, d: 0.3, x: 0.29, y: 0.4, z: 0 });
+        P.plate.push({ w: 0.06, h: 0.28, d: 0.3, x: -0.29, y: 0.4, z: 0 });
+        for (const i of [-1, 0, 1]) {
+            P.strap.push({ w: 0.1, h: 0.14, d: 0.08, x: i * 0.12, y: 0.27, z: -0.21 });
+            P.metal.push({ w: 0.03, h: 0.02, d: 0.02, x: i * 0.12, y: 0.35, z: -0.25 });
+        }
+    } else {
+        P.strap.push({ w: 0.64, h: 0.08, d: 0.34, x: 0, y: 0.5, z: 0 });
+        P.strap.push({ w: 0.08, h: 0.44, d: 0.32, x: 0.2, y: 0.34, z: 0 });
+        P.strap.push({ w: 0.08, h: 0.44, d: 0.32, x: -0.2, y: 0.34, z: 0 });
+        for (const i of [-1, 0, 1]) {
+            P.strap.push({ w: 0.1, h: 0.13, d: 0.08, x: i * 0.13, y: 0.2, z: -0.2 });
+        }
+    }
+
+    // admin pouch, radio + antenna, belt pouches, dump pouch
+    P.strap.push({ w: 0.18, h: 0.1, d: 0.06, x: 0, y: 0.5, z: -0.2 });
+    P.plate.push({ w: 0.09, h: 0.16, d: 0.06, x: 0.235, y: 0.5, z: -0.17 });
+    P.metal.push({ cyl: { r: 0.009, h: 0.34, seg: 5 }, x: 0.235, y: 0.75, z: -0.17 });
+    for (const i of [-1, 0, 1]) {
+        P.strap.push({ w: 0.1, h: 0.13, d: 0.09, x: i * 0.15, y: 0.02, z: -0.18 });
+    }
+    P.strap.push({ w: 0.09, h: 0.2, d: 0.16, x: 0.28, y: 0.05, z: 0.08 });
+    P.strap.push({ w: 0.09, h: 0.2, d: 0.16, x: -0.28, y: 0.05, z: 0.08 });
+
+    // chest knife + grenades + ID strip
+    P.metal.push({ w: 0.045, h: 0.22, d: 0.035, x: -0.245, y: 0.35, z: -0.2, rz: 0.22 });
+    P.dark.push({ cyl: { r: 0.048, h: 0.12, seg: 8 }, x: 0.27, y: 0.2, z: -0.12 });
+    P.dark.push({ cyl: { r: 0.048, h: 0.12, seg: 8 }, x: -0.27, y: 0.2, z: -0.12 });
+    P.visor.push({ w: 0.3, h: 0.05, d: 0.02, x: 0, y: 0.2, z: -0.2 });
+
+    /* ---------------- backpack ---------------- */
+    if (kit.backpack === 'small') {
+        P.dark.push({ w: 0.34, h: 0.34, d: 0.17, x: 0, y: 0.36, z: 0.24 });
+        P.strap.push({ w: 0.3, h: 0.05, d: 0.2, x: 0, y: 0.37, z: 0.25 });
+        P.strap.push({ w: 0.06, h: 0.3, d: 0.2, x: 0.13, y: 0.38, z: 0.25 });
+        P.strap.push({ w: 0.06, h: 0.3, d: 0.2, x: -0.13, y: 0.38, z: 0.25 });
+    } else if (kit.backpack === 'heavy') {
+        P.armor.push({ w: 0.46, h: 0.44, d: 0.25, x: 0, y: 0.34, z: 0.27 });
+        P.strap.push({ w: 0.4, h: 0.06, d: 0.26, x: 0, y: 0.5, z: 0.28 });
+        P.metal.push({ cyl: { r: 0.09, h: 0.12, seg: 8 }, x: 0.16, y: 0.53, z: 0.28 });
+        P.dark.push({ cyl: { r: 0.07, h: 0.4, seg: 8 }, x: -0.17, y: 0.4, z: 0.31, rz: Math.PI / 2 });
+        if (kit.antenna) {
+            P.metal.push({ cyl: { r: 0.012, h: 0.7, seg: 5 }, x: -0.2, y: 0.85, z: 0.28, rz: 0.12 });
+        }
+    }
+
+    /* ---------------- head ---------------- */
+    H.dark.push({ w: 0.3, h: 0.32, d: 0.3, x: 0, y: 0, z: 0 });
+    H.dark.push({ w: 0.26, h: 0.1, d: 0.26, x: 0, y: -0.16, z: 0.01 });
+    H.dark.push({ cyl: { r: 0.09, h: 0.1, seg: 8 }, x: 0, y: -0.22, z: 0 });
+
+    if (kit.helmet === 'combat') {
+        H.armor.push({ w: 0.38, h: 0.19, d: 0.4, x: 0, y: 0.15, z: 0 });
+        H.armor.push({ w: 0.4, h: 0.06, d: 0.42, x: 0, y: 0.055, z: 0 });
+        H.metal.push({ w: 0.1, h: 0.09, d: 0.1, x: 0, y: 0.24, z: -0.16 });
+        H.metal.push({ w: 0.04, h: 0.06, d: 0.2, x: 0.2, y: 0.13, z: 0 });
+        H.metal.push({ w: 0.04, h: 0.06, d: 0.2, x: -0.2, y: 0.13, z: 0 });
+    } else if (kit.helmet === 'heavy' || kit.helmet === 'juggernaut') {
+        H.armor.push({ w: 0.46, h: 0.26, d: 0.46, x: 0, y: 0.16, z: 0 });
+        H.armor.push({ w: 0.48, h: 0.07, d: 0.48, x: 0, y: 0.03, z: 0 });
+        H.plate.push({ w: 0.36, h: 0.14, d: 0.04, x: 0, y: 0.02, z: -0.21 });
+        H.metal.push({ w: 0.05, h: 0.05, d: 0.05, x: 0.22, y: 0.16, z: -0.1 });
+        H.metal.push({ w: 0.05, h: 0.05, d: 0.05, x: -0.22, y: 0.16, z: -0.1 });
+        if (kit.helmet === 'juggernaut') {
+            H.armor.push({ w: 0.18, h: 0.12, d: 0.08, x: 0, y: 0.26, z: -0.2 });
+        }
+    } else if (kit.helmet === 'boonie') {
+        H.armor.push({ cyl: { r: 0.3, h: 0.07, seg: 12 }, x: 0, y: 0.16, z: 0 });
+        H.armor.push({ cyl: { r: 0.18, h: 0.14, seg: 12 }, x: 0, y: 0.23, z: 0 });
+        H.strap.push({ w: 0.38, h: 0.05, d: 0.38, x: 0, y: 0.15, z: 0 });
+    } else if (kit.helmet === 'spec') {
+        H.armor.push({ w: 0.34, h: 0.16, d: 0.36, x: 0, y: 0.15, z: 0.01 });
+        H.armor.push({ w: 0.3, h: 0.08, d: 0.32, x: 0, y: 0.07, z: 0.02 });
+        H.metal.push({ w: 0.09, h: 0.07, d: 0.08, x: 0, y: 0.24, z: -0.13 });
+    }
+    if (kit.hood) {
+        H.dark.push({ w: 0.36, h: 0.38, d: 0.36, x: 0, y: -0.01, z: 0.03 });
+    }
+
+    // visor / goggles
+    if (kit.visor === 'bar' || kit.visor === 'visor') {
+        H.visor.push({ w: 0.3, h: 0.09, d: 0.05, x: 0, y: 0.02, z: -0.17 });
+    } else if (kit.visor === 'goggles') {
+        H.visor.push({ w: 0.3, h: 0.07, d: 0.06, x: 0, y: 0.06, z: -0.17 });
+        H.strap.push({ w: 0.34, h: 0.05, d: 0.34, x: 0, y: 0.06, z: 0 });
+    } else if (kit.visor === 'slit') {
+        H.visor.push({ w: 0.28, h: 0.045, d: 0.02, x: 0, y: 0.03, z: -0.22 });
+    } else if (kit.visor === 'scope') {
+        H.metal.push({ cyl: { r: 0.045, h: 0.12, seg: 8 }, x: 0.12, y: 0.06, z: -0.17, rx: Math.PI / 2 });
+        H.visor.push({ w: 0.05, h: 0.05, d: 0.02, x: 0.12, y: 0.06, z: -0.24 });
+    }
+
+    // headset + mic + chin strap
+    H.dark.push({ w: 0.05, h: 0.12, d: 0.12, x: 0.2, y: -0.04, z: 0.02 });
+    H.dark.push({ w: 0.05, h: 0.12, d: 0.12, x: -0.2, y: -0.04, z: 0.02 });
+    H.metal.push({ cyl: { r: 0.011, h: 0.16, seg: 5 }, x: 0.11, y: -0.09, z: -0.15, rx: 0.5 });
+    H.strap.push({ w: 0.03, h: 0.2, d: 0.03, x: 0.13, y: -0.17, z: -0.05, rz: 0.22 });
+    H.strap.push({ w: 0.03, h: 0.2, d: 0.03, x: -0.13, y: -0.17, z: -0.05, rz: -0.22 });
+
+    /* ---------------- limbs ---------------- */
+    const A = { armor: [], dark: [], strap: [], plate: [], metal: [], visor: [] };
+    A.armor.push({ w: 0.15, h: 0.3, d: 0.15, x: 0, y: -0.17, z: 0 });
+    if (kit.pauldron > 0) {
+        A.armor.push({ w: 0.2 + kit.pauldron, h: 0.14 + kit.pauldron * 0.5, d: 0.26 + kit.pauldron, x: 0, y: 0.02, z: 0 });
+        A.plate.push({ w: 0.18 + kit.pauldron, h: 0.05, d: 0.24 + kit.pauldron, x: 0, y: 0.09, z: 0 });
+    }
+    A.strap.push({ w: 0.16, h: 0.05, d: 0.16, x: 0, y: -0.3, z: 0 });
+
+    const F = { armor: [], dark: [], strap: [], plate: [], metal: [], visor: [] };
+    F.dark.push({ w: 0.13, h: 0.28, d: 0.13, x: 0, y: -0.14, z: 0 });
+    F.strap.push({ w: 0.14, h: 0.05, d: 0.14, x: 0, y: -0.27, z: 0 });
+    F.plate.push({ w: 0.15, h: 0.1, d: 0.15, x: 0, y: 0.01, z: 0 });     // elbow pad
+    F.plate.push({ w: 0.12, h: 0.03, d: 0.12, x: 0, y: -0.31, z: -0.02 }); // knuckle plate
+    F.strap.push({ w: 0.11, h: 0.12, d: 0.12, x: 0, y: -0.3, z: 0 });      // glove
+
+    const T = { armor: [], dark: [], strap: [], plate: [], metal: [], visor: [] };
+    T.armor.push({ w: 0.2, h: 0.42, d: 0.2, x: 0, y: -0.2, z: 0 });
+    T.strap.push({ w: 0.21, h: 0.05, d: 0.21, x: 0, y: -0.4, z: 0 });
+
+    const S = { armor: [], dark: [], strap: [], plate: [], metal: [], visor: [] };
+    S.dark.push({ w: 0.17, h: 0.4, d: 0.17, x: 0, y: -0.2, z: 0 });
+    S.strap.push({ w: 0.18, h: 0.05, d: 0.18, x: 0, y: -0.36, z: 0 });
+    S.dark.push({ w: 0.19, h: 0.14, d: 0.28, x: 0, y: -0.44, z: -0.05 });
+    S.plate.push({ w: 0.2, h: 0.04, d: 0.3, x: 0, y: -0.51, z: -0.05 });
+    if (kit.kneePads) S.plate.push({ w: 0.19, h: 0.12, d: 0.09, x: 0, y: -0.03, z: -0.09 });
+
+    bp = {
+        trunk: bucketsOf(`trunk|${cls}`, P),
+        head: bucketsOf(`head|${cls}`, H),
+        armUpper: bucketsOf(`armU|${cls}`, A),
+        armFore: bucketsOf(`armF|${cls}`, F),
+        thigh: bucketsOf(`thigh|${cls}`, T),
+        shin: bucketsOf(`shin|${cls}`, S)
+    };
+    RIG_CACHE.set(cls, bp);
+    return bp;
+}
+
+/**
+ * Build one operator rig.
+ * @param {number} armorCol   armour tint
+ * @param {number} visorCol   emissive visor tint
+ * @param {number} scale      uniform scale
+ * @param {string|null} label nametag text
+ * @param {string} labelCol   nametag colour
+ * @param {boolean} hasLaser  marksman laser sight
+ * @param {string} cls        trooper | rusher | heavy | marksman | operator | boss
+ */
 export function createCharacterRig(armorCol, visorCol, scale = 1, label = null, labelCol = '#fff', hasLaser = false, cls = 'trooper') {
     const kit = CLASS_KIT[cls] || CLASS_KIT.trooper;
+    const bp = rigBlueprint(cls, kit);
     const root = new THREE.Group();
 
-    // Per-instance materials (tint for flashes, fade on death).
-    const aMat = new THREE.MeshStandardMaterial({ color: armorCol, roughness: 0.68, metalness: 0.22 });
-    const dMat = new THREE.MeshStandardMaterial({ color: 0x1b232e, roughness: 0.9, metalness: 0.08 });
+    // Per-instance materials so hit flashes and death fades stay local.
+    const aMat = new THREE.MeshStandardMaterial({
+        map: camoTexture(armorCol), roughness: 0.74, metalness: 0.2
+    });
+    const dMat = new THREE.MeshStandardMaterial({
+        map: camoTexture(0x1b232e), roughness: 0.92, metalness: 0.06
+    });
     const vMat = visorMaterial(visorCol);
     const owned = [aMat, dMat];
+
+    const attach = (parent, geo, mat, tag = 'body') => {
+        if (!geo) return null;
+        const m = new THREE.Mesh(geo, mat);
+        m.castShadow = true;
+        m.receiveShadow = false;
+        m.userData.part = tag;
+        parent.add(m);
+        return m;
+    };
 
     const pelvis = new THREE.Group();
     pelvis.position.y = 0.92;
     root.add(pelvis);
 
-    const mesh = (geo, mat, x, y, z, parent = pelvis) => {
-        const m = new THREE.Mesh(geo, mat);
-        m.position.set(x, y, z);
-        m.castShadow = true;
-        m.receiveShadow = false;
-        parent.add(m);
-        return m;
-    };
-
-    /* ---------------- torso ---------------- */
-    const torso = mesh(box(0.56, 0.6, 0.3), aMat, 0, 0.34, 0);
-    torso.userData.part = 'body';
-
-    // abdomen / belt
-    mesh(box(0.48, 0.18, 0.28), dMat, 0, 0.03, 0).userData.part = 'body';
-    const belt = mesh(box(0.5, 0.07, 0.3), SHARED.strap, 0, 0.0, 0);
-    belt.userData.part = 'body';
-    mesh(sphere(0.045, 8), SHARED.metal, 0.16, 0.0, -0.16);  // belt buckle detail
-
-    if (kit.chestPlate) {
-        const vest = mesh(box(0.6, 0.4, 0.36), dMat, 0, 0.38, 0);
-        vest.userData.part = 'body';
-        // magazine pouches
-        for (let i = -1; i <= 1; i++) {
-            mesh(box(0.11, 0.13, 0.07), SHARED.strap, i * 0.14, 0.26, -0.19);
-        }
-        const plate = mesh(box(0.34, 0.26, 0.05), SHARED.plate, 0, 0.42, -0.2);
-        plate.userData.part = 'body';
-    } else {
-        // webbing straps only
-        mesh(box(0.66, 0.07, 0.34), SHARED.strap, 0, 0.5, 0);
-        mesh(box(0.07, 0.42, 0.34), SHARED.strap, 0.2, 0.34, 0);
-        mesh(box(0.07, 0.42, 0.34), SHARED.strap, -0.2, 0.34, 0);
-    }
-
-    // emissive ID strip
-    const strip = mesh(box(0.3, 0.05, 0.02), vMat, 0, 0.2, -0.19);
-    strip.userData.part = 'body';
+    const torso = attach(pelvis, bp.trunk.armor, aMat);
+    attach(pelvis, bp.trunk.dark, dMat);
+    attach(pelvis, bp.trunk.strap, SHARED.strap);
+    attach(pelvis, bp.trunk.plate, SHARED.plate);
+    attach(pelvis, bp.trunk.metal, SHARED.metal);
+    const strip = attach(pelvis, bp.trunk.visor, vMat);
 
     /* ---------------- head ---------------- */
     const headGrp = new THREE.Group();
     headGrp.position.y = 0.76;
     pelvis.add(headGrp);
-
-    const head = mesh(box(0.32, 0.34, 0.32), dMat, 0, 0, 0, headGrp);
-    head.userData.part = 'head';
     headGrp.userData.part = 'head';
+    attach(headGrp, bp.head.dark, dMat, 'head');
+    attach(headGrp, bp.head.armor, aMat, 'head');
+    attach(headGrp, bp.head.plate, SHARED.plate, 'head');
+    attach(headGrp, bp.head.strap, SHARED.strap, 'head');
+    attach(headGrp, bp.head.metal, SHARED.metal, 'head');
+    const visorMesh = attach(headGrp, bp.head.visor, vMat, 'head');
+    if (visorMesh && (cls === 'heavy' || cls === 'boss')) visorMesh.userData.weakSpot = true;
 
-    if (kit.helmet === 'combat') {
-        const h = mesh(box(0.38, 0.2, 0.4), aMat, 0, 0.14, 0, headGrp);
-        h.userData.part = 'head';
-        // NVG mount + side rails
-        mesh(box(0.1, 0.08, 0.1), SHARED.metal, 0, 0.2, -0.2, headGrp);
-        mesh(cyl(0.03, 0.03, 0.14, 8), SHARED.metal, 0.19, 0.1, 0, headGrp).rotation.z = Math.PI / 2;
-    } else if (kit.helmet === 'heavy' || kit.helmet === 'juggernaut') {
-        const h = mesh(box(0.46, 0.26, 0.46), aMat, 0, 0.15, 0, headGrp);
-        h.userData.part = 'head';
-        // face shield + glowing slit (weak spot)
-        mesh(box(0.36, 0.14, 0.04), SHARED.plate, 0, 0.02, -0.19, headGrp);
-        const slit = mesh(box(0.28, 0.045, 0.02), vMat, 0, 0.03, -0.21, headGrp);
-        slit.userData.part = 'head';
-        slit.userData.weakSpot = true;
-        if (kit.helmet === 'juggernaut') {
-            mesh(box(0.16, 0.1, 0.06), vMat, 0, 0.24, -0.2, headGrp);
-        }
-    } else if (kit.helmet === 'boonie') {
-        mesh(cyl(0.26, 0.3, 0.09, 12), aMat, 0, 0.16, 0, headGrp);
-        mesh(cyl(0.17, 0.18, 0.14, 12), aMat, 0, 0.22, 0, headGrp);
-    } else if (kit.helmet === 'spec') {
-        const h = mesh(sphere(0.21, 12), aMat, 0, 0.11, 0, headGrp);
-        h.scale.set(1, 0.85, 1.05);
-        h.userData.part = 'head';
-    }
-    if (kit.hood) {
-        const hood = mesh(sphere(0.235, 10), dMat, 0, 0.03, 0.02, headGrp);
-        hood.scale.set(1.05, 1.15, 1.15);
-        hood.userData.part = 'head';
-    }
-    if (kit.visor === 'bar' || kit.visor === 'visor') {
-        const v = mesh(box(0.3, 0.09, 0.05), vMat, 0, 0.02, -0.17, headGrp);
-        v.userData.part = 'head';
-    } else if (kit.visor === 'goggles') {
-        const v = mesh(box(0.3, 0.07, 0.06), vMat, 0, 0.06, -0.17, headGrp);
-        v.userData.part = 'head';
-    } else if (kit.visor === 'scope') {
-        const v = mesh(cyl(0.045, 0.045, 0.12, 8), SHARED.metal, 0.12, 0.06, -0.17, headGrp);
-        v.rotation.x = Math.PI / 2;
-        v.userData.part = 'head';
-        mesh(sphere(0.03, 8), vMat, 0.12, 0.06, -0.24, headGrp);
-    }
-
-    /* ---------------- shoulders / arms ---------------- */
+    /* ---------------- arms ---------------- */
     const makeArm = (side) => {
         const shoulder = new THREE.Group();
         shoulder.position.set(side * 0.35, 0.6, 0);
         pelvis.add(shoulder);
+        attach(shoulder, bp.armUpper.armor, aMat);
+        attach(shoulder, bp.armUpper.plate, SHARED.plate);
+        attach(shoulder, bp.armUpper.strap, SHARED.strap);
 
-        if (kit.pauldron > 0) {
-            const pad = mesh(box(0.2 + kit.pauldron, 0.14 + kit.pauldron * 0.5, 0.26 + kit.pauldron), aMat, side * 0.02, 0.02, 0, shoulder);
-            pad.userData.part = 'body';
-        }
-        const upper = mesh(box(0.15, 0.3, 0.15), aMat, 0, -0.17, 0, shoulder);
-        upper.userData.part = 'body';
         const elbow = new THREE.Group();
         elbow.position.y = -0.33;
         shoulder.add(elbow);
-        const fore = mesh(box(0.13, 0.28, 0.13), dMat, 0, -0.14, 0, elbow);
-        fore.userData.part = 'body';
-        const hand = mesh(box(0.11, 0.12, 0.12), SHARED.strap, 0, -0.3, 0, elbow);
-        hand.userData.part = 'body';
+        attach(elbow, bp.armFore.dark, dMat);
+        attach(elbow, bp.armFore.plate, SHARED.plate);
+        attach(elbow, bp.armFore.strap, SHARED.strap);
 
         if (kit.shield && side < 0) {
-            const plate = mesh(box(0.09, 0.42, 0.34), SHARED.plate, -0.12, -0.12, 0, elbow);
+            const plate = new THREE.Mesh(box(0.09, 0.42, 0.34), SHARED.plate);
+            plate.position.set(-0.12, -0.12, 0);
+            plate.castShadow = true;
             plate.userData.part = 'body';
-            mesh(box(0.02, 0.1, 0.16), vMat, -0.17, -0.06, 0, elbow);
+            elbow.add(plate);
+            const glow = new THREE.Mesh(box(0.02, 0.1, 0.16), vMat);
+            glow.position.set(-0.17, -0.06, 0);
+            elbow.add(glow);
         }
+
+        const hand = new THREE.Object3D();
+        hand.position.y = -0.3;
+        elbow.add(hand);
         return { shoulder, elbow, hand };
     };
     const armL = makeArm(-1);
@@ -342,67 +569,64 @@ export function createCharacterRig(armorCol, visorCol, scale = 1, label = null, 
     armL.shoulder.rotation.x = -0.95;
     armL.elbow.rotation.x = 0.35;
 
-    /* ---------------- weapon ---------------- */
-    const weaponGrp = new THREE.Group();
-    weaponGrp.position.set(0.24, 0.52, -0.3);
-    pelvis.add(weaponGrp);
-    buildCharacterWeapon(weaponGrp, kit.weapon, aMat);
-
     /* ---------------- legs ---------------- */
     const makeLeg = (side) => {
         const hip = new THREE.Group();
         hip.position.set(side * 0.15, -0.04, 0);
         pelvis.add(hip);
-        const thigh = mesh(box(0.2, 0.42, 0.2), aMat, 0, -0.2, 0, hip);
-        thigh.userData.part = 'body';
-        if (kit.kneePads) mesh(box(0.19, 0.12, 0.1), SHARED.plate, 0, -0.38, -0.07, hip);
+        attach(hip, bp.thigh.armor, aMat);
+        attach(hip, bp.thigh.strap, SHARED.strap);
+        if (side > 0) {
+            // drop-leg holster on the right thigh
+            const holster = new THREE.Mesh(box(0.1, 0.22, 0.13), SHARED.strap);
+            holster.position.set(0.16, -0.22, 0.02);
+            holster.castShadow = true;
+            holster.userData.part = 'body';
+            hip.add(holster);
+            const grip = new THREE.Mesh(box(0.06, 0.1, 0.06), SHARED.metal);
+            grip.position.set(0.16, -0.31, 0.06);
+            grip.userData.part = 'body';
+            hip.add(grip);
+        }
+
         const knee = new THREE.Group();
         knee.position.y = -0.42;
         hip.add(knee);
-        const shin = mesh(box(0.17, 0.4, 0.17), dMat, 0, -0.2, 0, knee);
-        shin.userData.part = 'body';
-        const boot = mesh(box(0.19, 0.14, 0.28), SHARED.boot, 0, -0.42, -0.04, knee);
-        boot.userData.part = 'body';
+        attach(knee, bp.shin.dark, dMat);
+        attach(knee, bp.shin.plate, SHARED.plate);
+        attach(knee, bp.shin.strap, SHARED.strap);
         return { hip, knee };
     };
     const legL = makeLeg(-1);
     const legR = makeLeg(1);
 
-    /* ---------------- backpack ---------------- */
-    let backpack = null;
-    if (kit.backpack === 'small') {
-        backpack = mesh(box(0.34, 0.34, 0.16), dMat, 0, 0.36, 0.22);
-        backpack.userData.part = 'body';
-        mesh(box(0.3, 0.05, 0.19), vMat, 0, 0.36, 0.23);
-    } else if (kit.backpack === 'heavy') {
-        backpack = mesh(box(0.46, 0.44, 0.24), aMat, 0, 0.34, 0.25);
-        backpack.userData.part = 'body';
-        mesh(cyl(0.09, 0.09, 0.12, 8), SHARED.metal, 0.16, 0.52, 0.26);
-        if (kit.antenna) {
-            const ant = mesh(cyl(0.012, 0.02, 0.7, 5), SHARED.metal, -0.2, 0.85, 0.28);
-            ant.rotation.z = 0.12;
-        }
-    }
+    /* ---------------- weapon ---------------- */
+    const weaponGrp = new THREE.Group();
+    weaponGrp.position.set(0.24, 0.52, -0.3);
+    pelvis.add(weaponGrp);
+    buildCharacterWeapon(weaponGrp, kit.weapon);
 
     /* ---------------- ghillie cloak (marksman) ---------------- */
     const cloakParts = [];
     if (kit.cloak) {
         for (let i = 0; i < 7; i++) {
             const strip = new THREE.Mesh(box(0.13, 0.5 + Math.random() * 0.3, 0.03), MATS.foliage);
-            strip.position.set(-0.3 + i * 0.1, 0.2 - Math.random() * 0.1, 0.17 + Math.random() * 0.05);
+            strip.position.set(-0.3 + i * 0.1, 0.2 - Math.random() * 0.1, 0.18 + Math.random() * 0.05);
             strip.rotation.z = (Math.random() - 0.5) * 0.4;
             strip.castShadow = true;
+            strip.userData.part = 'body';
             pelvis.add(strip);
             cloakParts.push(strip);
         }
         const mantle = new THREE.Mesh(box(0.62, 0.2, 0.44), MATS.foliage);
         mantle.position.set(0, 0.6, 0.06);
         mantle.castShadow = true;
+        mantle.userData.part = 'body';
         pelvis.add(mantle);
         cloakParts.push(mantle);
     }
 
-    /* ---------------- laser sights ---------------- */
+    /* ---------------- laser sight ---------------- */
     let laser = null;
     if (hasLaser) {
         const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -40)]);
@@ -414,8 +638,8 @@ export function createCharacterRig(armorCol, visorCol, scale = 1, label = null, 
         pelvis.add(laser);
     }
 
-    /* ---------------- overlays & shadow ---------------- */
-    const shadow = blobSprite(0.55 * Math.max(0.85, scale), 0.5);
+    /* ---------------- overlays & contact shadow ---------------- */
+    const shadow = blobSprite(0.58 * Math.max(0.85, scale), 0.5);
     root.add(shadow);
 
     if (label) root.add(createNameTag(label, labelCol));
@@ -425,19 +649,19 @@ export function createCharacterRig(armorCol, visorCol, scale = 1, label = null, 
     root.scale.setScalar(scale);
     root.userData.rig = {
         cls, kit, pelvis, torso, headGrp, legL, legR, armL, armR, weaponGrp,
-        backpack, cloakParts, laser, hpBar, shadow, aMat, dMat, vMat,
+        backpack: null, cloakParts, laser, hpBar, shadow, aMat, dMat, vMat,
         baseCol: new THREE.Color(armorCol),
         owned,
         dead: false,
         fade: 1,
         rest: {
             pelvisY: pelvis.position.y,
-            hipL: legL && legL.hip ? legL.hip.rotation.x : 0,
-            hipR: legR && legR.hip ? legR.hip.rotation.x : 0,
-            kneeL: legL && legL.knee ? legL.knee.rotation.x : 0,
-            kneeR: legR && legR.knee ? legR.knee.rotation.x : 0,
-            shoulderL: armL && armL.shoulder ? armL.shoulder.rotation.x : 0,
-            shoulderR: armR && armR.shoulder ? armR.shoulder.rotation.x : 0,
+            hipL: legL.hip.rotation.x,
+            hipR: legR.hip.rotation.x,
+            kneeL: legL.knee.rotation.x,
+            kneeR: legR.knee.rotation.x,
+            shoulderL: armL.shoulder.rotation.x,
+            shoulderR: armR.shoulder.rotation.x,
             headX: headGrp.rotation.x,
             headZ: headGrp.rotation.z
         }
@@ -446,10 +670,20 @@ export function createCharacterRig(armorCol, visorCol, scale = 1, label = null, 
 }
 
 /**
- * Procedural third-person animation for a living combatant.
- * Drives the run cycle, weapon shouldering, head tracking, flinch and the
- * marksman ghillie flutter from a couple of scalars — no clips, no mixers.
+ * Build every class blueprint (and weapon geometry) up front so the first
+ * spawn of a class never causes a geometry/VBO upload hitch mid-firefight.
  */
+export function prewarmCharacterBlueprints() {
+    for (const cls of Object.keys(CLASS_KIT)) {
+        rigBlueprint(cls, CLASS_KIT[cls]);
+    }
+    for (const kind of ['smg', 'rifle', 'lmg', 'dmr', 'none']) {
+        const M = { metal: [{ w: 0.1, h: 0.1, d: 0.1, x: 0, y: 0, z: 0 }], accent: [{ w: 0.05, h: 0.05, d: 0.05, x: 0, y: 0, z: 0 }] };
+        mergedParts(`weapon|${kind}|metal`, M.metal);
+        mergedParts(`weapon|${kind}|accent`, M.accent);
+    }
+}
+
 export function animateCharacter(rig, s) {
     if (!rig || rig.dead) return;
     const dt = s.dt || 0.016;
@@ -459,6 +693,8 @@ export function animateCharacter(rig, s) {
     const flinch = THREE.MathUtils.clamp(s.flinch ?? 0, 0, 1);
     const stride = 0.62 * speed01;
     const phase = s.phase || 0;
+    const crouch = THREE.MathUtils.clamp(s.crouch ?? 0, 0, 1);
+    const prone = THREE.MathUtils.clamp(s.prone ?? 0, 0, 1);
     const smooth = 1 - Math.pow(0.0001, dt);
 
     const target = (obj, key, value) => {
@@ -466,14 +702,19 @@ export function animateCharacter(rig, s) {
     };
 
     // --- legs: alternating stride, knee bend on the back swing ---------
-    target(rig.legL.hip.rotation, 'x', Math.sin(phase) * stride);
-    target(rig.legR.hip.rotation, 'x', -Math.sin(phase) * stride);
-    target(rig.legL.knee.rotation, 'x', Math.max(0, -Math.sin(phase)) * 0.85 * speed01);
-    target(rig.legR.knee.rotation, 'x', Math.max(0, Math.sin(phase)) * 0.85 * speed01);
+    const crouchHip = crouch * 0.85 + prone * 1.25;
+    const crouchKnee = crouch * 1.35 + prone * 0.15;
+    target(rig.legL.hip.rotation, 'x', Math.sin(phase) * stride + crouchHip);
+    target(rig.legR.hip.rotation, 'x', -Math.sin(phase) * stride + crouchHip);
+    target(rig.legL.knee.rotation, 'x', Math.max(0, -Math.sin(phase)) * 0.85 * speed01 + crouchKnee);
+    target(rig.legR.knee.rotation, 'x', Math.max(0, Math.sin(phase)) * 0.85 * speed01 + crouchKnee);
 
-    // --- pelvis: vertical bob + lateral weight shift -------------------
-    rig.pelvis.position.y = 0.92 + Math.abs(Math.sin(phase)) * 0.055 * speed01
-        - aim * 0.03 + flinch * 0.04;
+    // --- pelvis: vertical bob, crouch drop, prone lie-down -------------
+    rig.pelvis.position.y = THREE.MathUtils.lerp(
+        0.92 + Math.abs(Math.sin(phase)) * 0.055 * speed01 - aim * 0.03 + flinch * 0.04,
+        0.3, prone
+    ) - crouch * 0.3;
+    target(rig.pelvis.rotation, 'x', -prone * 1.32 + crouch * 0.05);
     target(rig.pelvis.position, 'x', Math.sin(phase) * 0.025 * speed01);
     target(rig.pelvis.rotation, 'z', -Math.sin(phase) * 0.05 * speed01);
 
@@ -555,51 +796,48 @@ export function resetRig(root) {
 /* ------------------------------------------------------------------ */
 /* Per-class weapon silhouettes (third person)                        */
 /* ------------------------------------------------------------------ */
-function buildCharacterWeapon(parent, kind, aMat) {
-    const add = (geo, mat, x, y, z, rx = 0) => {
-        const m = new THREE.Mesh(geo, mat);
-        m.position.set(x, y, z);
-        m.rotation.x = rx;
-        m.castShadow = true;
-        parent.add(m);
-        return m;
-    };
+function buildCharacterWeapon(parent, kind) {
+    const M = { metal: [], accent: [] };
+    const metal = (w, h, d, x, y, z, rx = 0) => M.metal.push({ w, h, d, x, y, z, rx });
+    const tube = (r, h, x, y, z) => M.metal.push({ cyl: { r, h, seg: 8 }, x, y, z, rx: Math.PI / 2 });
+    const accent = (w, h, d, x, y, z, rz = 0) => M.accent.push({ w, h, d, x, y, z, rz });
 
     if (kind === 'smg') {
-        add(box(0.07, 0.09, 0.34), SHARED.metal, 0, 0, -0.05);
-        add(cyl(0.014, 0.014, 0.16, 8), SHARED.metal, 0, 0.01, -0.28).rotation.x = Math.PI / 2;
-        add(box(0.045, 0.14, 0.05), aMat, 0, -0.1, 0.02);
+        metal(0.07, 0.09, 0.34, 0, 0, -0.05);
+        tube(0.014, 0.16, 0, 0.01, -0.28);
+        accent(0.045, 0.14, 0.05, 0, -0.1, 0.02);
+        accent(0.05, 0.05, 0.14, 0, 0.06, -0.02);      // optic rail
     } else if (kind === 'rifle') {
-        add(box(0.075, 0.1, 0.5), SHARED.metal, 0, 0, -0.08);
-        add(box(0.06, 0.08, 0.16), aMat, 0, -0.01, 0.16);
-        add(cyl(0.016, 0.016, 0.26, 8), SHARED.metal, 0, 0.01, -0.44).rotation.x = Math.PI / 2;
-        add(box(0.05, 0.14, 0.06), aMat, 0, -0.11, 0.04);
-        add(box(0.04, 0.05, 0.1), SHARED.metal, 0, 0.08, -0.06);
+        metal(0.075, 0.1, 0.5, 0, 0, -0.08);
+        tube(0.016, 0.26, 0, 0.01, -0.44);
+        accent(0.06, 0.08, 0.16, 0, -0.01, 0.16);
+        accent(0.05, 0.14, 0.06, 0, -0.11, 0.04);
+        metal(0.04, 0.05, 0.1, 0, 0.08, -0.06);
+        accent(0.04, 0.06, 0.18, 0, -0.06, -0.22);      // handguard
     } else if (kind === 'lmg') {
-        add(box(0.1, 0.12, 0.58), SHARED.metal, 0, 0, -0.1);
-        add(cyl(0.026, 0.026, 0.42, 10), SHARED.metal, 0, 0.01, -0.5).rotation.x = Math.PI / 2;
-        add(cyl(0.09, 0.09, 0.12, 12), aMat, 0, -0.12, 0.02).rotation.z = Math.PI / 2;
-        add(box(0.05, 0.2, 0.07), aMat, 0, -0.14, 0.06);
+        metal(0.1, 0.12, 0.58, 0, 0, -0.1);
+        tube(0.026, 0.42, 0, 0.01, -0.5);
+        accent(0.09, 0.09, 0.12, 0, -0.12, 0.02, Math.PI / 2);
+        accent(0.05, 0.2, 0.07, 0, -0.14, 0.06);
+        metal(0.04, 0.04, 0.24, 0, 0.09, -0.2);         // carry handle
     } else if (kind === 'dmr') {
-        add(box(0.07, 0.09, 0.62), SHARED.metal, 0, 0, -0.12);
-        add(cyl(0.018, 0.018, 0.36, 8), SHARED.metal, 0, 0.01, -0.56).rotation.x = Math.PI / 2;
-        const scope = add(cyl(0.035, 0.035, 0.26, 10), SHARED.metal, 0, 0.1, -0.1);
-        scope.rotation.x = Math.PI / 2;
-        scope.userData.scopeGlint = true;
-        add(box(0.05, 0.13, 0.06), aMat, 0, -0.1, 0.06);
+        metal(0.07, 0.09, 0.62, 0, 0, -0.12);
+        tube(0.018, 0.36, 0, 0.01, -0.56);
+        metal(0.035, 0.035, 0.26, 0, 0.1, -0.1, Math.PI / 2);  // scope body
+        metal(0.05, 0.07, 0.06, 0, 0.05, -0.1);                // mount
+        accent(0.05, 0.13, 0.06, 0, -0.1, 0.06);
+    }
+
+    for (const key of Object.keys(M)) {
+        if (!M[key].length) continue;
+        const mesh = new THREE.Mesh(mergedParts(`weapon|${kind}|${key}`, M[key]),
+            key === 'metal' ? SHARED.metal : SHARED.strap);
+        mesh.castShadow = true;
+        mesh.userData.part = 'body';
+        parent.add(mesh);
     }
 }
 
-/* ------------------------------------------------------------------ */
-/* Death + disposal                                                   */
-/* ------------------------------------------------------------------ */
-/**
- * Directional death collapse.
- * @param {THREE.Group} root          rig root
- * @param {THREE.Vector3} direction  shot direction (world space, normalised)
- * @param {boolean} headshot          triggers the head-snap
- * @param {number} t                  0..1 progress
- */
 export function poseDeath(root, direction, headshot, t, dt) {
     const rig = root.userData && root.userData.rig;
     if (!rig) return;
@@ -681,6 +919,11 @@ export function disposeCharacterMaterials() {
     VISOR_CACHE.clear();
     for (const g of GEO_CACHE.values()) g.dispose();
     GEO_CACHE.clear();
+    for (const g of MERGED_CACHE.values()) g.dispose();
+    MERGED_CACHE.clear();
+    for (const t of CAMO_CACHE.values()) t.dispose();
+    CAMO_CACHE.clear();
+    RIG_CACHE.clear();
     if (blobTexture) {
         blobTexture.dispose();
         blobTexture = null;

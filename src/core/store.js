@@ -15,7 +15,7 @@ const SAVE_KEY = 'szp_ultra_save_v2';
 
 export const DEFAULT_SETTINGS = {
     graphics: 'high', shadows: true, bloom: true, resScale: 1.0, adaptiveRes: true,
-    lightPreset: 'golden', motionFX: true, contactShadows: true,
+    lightPreset: 'golden', motionFX: true, contactShadows: true, cine: true,
     brightness: 1.05, fov: 82, showFps: false, dmgNums: true, particles: true,
     sens: 1.0, adsSens: 0.6, invertY: false,
     master: 75, sfx: 90, amb: 35, muted: false,

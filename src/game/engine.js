@@ -15,6 +15,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { createGradePass, applyGradePreset, updateGrade } from '../render/grade.js';
 
 import {
     WEAPONS, DEFAULT_KEYS, KEY_LABELS, RULES, statsFor, keyLabel
@@ -28,7 +29,7 @@ import { AudioSys } from '../core/audio.js';
 import { Pools } from '../core/pools.js';
 import { MATS, buildMaterials } from '../world/materials.js';
 import { World } from '../world/arena.js';
-import { createCharacterRig, updateHPBar, disposeRig, poseDeath, resetRig, animateCharacter } from '../world/characters.js';
+import { createCharacterRig, updateHPBar, disposeRig, poseDeath, resetRig, animateCharacter, prewarmCharacterBlueprints } from '../world/characters.js';
 import { Lighting } from '../world/lighting.js';
 import {
     VM, buildWeaponModel, animateViewmodel, setViewmodelVisible
@@ -41,7 +42,7 @@ import { $, clamp, setText, copyToClipboard } from '../core/utils.js';
 /* ================================================================== */
 /* Module state                                                       */
 /* ================================================================== */
-let renderer, scene, camera, composer, bloomPass, dirLight, hemiLight, rimLight, skyMat, muzzleLight;
+let renderer, scene, camera, composer, bloomPass, gradePass, dirLight, hemiLight, rimLight, skyMat, muzzleLight;
 let muzzleLightTimer = 0;
 let useComposer = true;
 let canvasEl;
@@ -92,6 +93,7 @@ const GRAVITY = 23;
 const JUMP_SPEED = 8.6;
 const EYE_STAND = 1.72;
 const EYE_CROUCH = 0.98;
+const EYE_PRONE = 0.46;
 
 const tmpVecA = new THREE.Vector3();
 const tmpVecB = new THREE.Vector3();
@@ -104,6 +106,7 @@ const player = {
     vel: new THREE.Vector3(),
     yaw: 0, pitch: 0,
     onGround: false, wasOnGround: false, coyote: 0, jumpBuffer: 0, crouched: false,
+    eyeH: EYE_STAND, posture: 'stand', prone: false, proneLatch: false, wantProne: false,
     hp: 100, armor: 0, money: RULES.ENDLESS_START_MONEY, kills: 0, deaths: 0,
     alive: true, respawnTimer: 0,
     grenades: 0, medkits: 0,
@@ -116,7 +119,7 @@ const player = {
     sprinting: false, sliding: false, slideTimer: 0, slideDir: new THREE.Vector3(),
     recoilPos: 0, recoilPitch: 0, swayX: 0, swayY: 0, bobT: 0, stepT: 0,
     landDip: 0, equipAnim: 0, inspectAnim: 0, knifeAnim: 0, shake: 0, spreadBonus: 0,
-    lastGroundedAt: 0, lowAmmoWarned: false
+    lastGroundedAt: 0, lowAmmoWarned: false, hurtPulse: 0
 };
 
 /* ================================================================== */
@@ -219,6 +222,7 @@ function initThree() {
     if (applied.lightPreset !== settings.lightPreset) {
         applied.lightPreset = settings.lightPreset;
         Lighting.apply(settings.lightPreset || 'golden');
+        if (gradePass) applyGradePreset(gradePass, settings.lightPreset || 'golden');
     }
     const exposureMul = Lighting.exposureMultiplier ? Lighting.exposureMultiplier() : 1;
     renderer.toneMappingExposure = settings.brightness * exposureMul;
@@ -233,6 +237,8 @@ function initThree() {
         bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.4, 0.88);
         composer.addPass(bloomPass);
         composer.addPass(new OutputPass());
+        gradePass = createGradePass();          // display-space grade, runs last
+        composer.addPass(gradePass);
     } catch (e) {
         useComposer = false;
         composer = null;
@@ -268,6 +274,7 @@ function initThree() {
     scene.add(muzzleLight);
 
     World.build(scene, MATS);
+    prewarmCharacterBlueprints();
 
     Lighting.init({ scene, renderer, dirLight, hemiLight, rimLight, skyMat });
     Lighting.apply(settings.lightPreset || 'golden');
@@ -337,6 +344,9 @@ function resetGear(keep = false) {
     player.scopeLvl = 0;
     player.aiming = false;
     player.crouched = false;
+    player.prone = false;
+    player.posture = 'stand';
+    player.eyeH = EYE_STAND;
     player.sliding = false;
     player.onGround = false;
     player.vel.set(0, 0, 0);
@@ -380,6 +390,9 @@ function spawnPlayer() {
     player.coyote = 0;
     player.jumpBuffer = 0;
     player.crouched = false;
+    player.prone = false;
+    player.posture = 'stand';
+    player.eyeH = EYE_STAND;
     HUD.showRespawn(false);
 }
 
@@ -982,6 +995,7 @@ function damagePlayer(dmg, attackerName, fromPos, weaponName = 'Rifle') {
         remaining -= absorbed;
     }
     player.hp = Math.max(0, player.hp - remaining);
+    player.hurtPulse = 1;
     player.shake = Math.max(player.shake, 0.08);
     HUD.damageFlash();
     if (fromPos) HUD.damageArc(fromPos, player);
@@ -1128,6 +1142,7 @@ function applySettings(initial = false) {
     if (applied.lightPreset !== settings.lightPreset) {
         applied.lightPreset = settings.lightPreset;
         Lighting.apply(settings.lightPreset || 'golden');
+        if (gradePass) applyGradePreset(gradePass, settings.lightPreset || 'golden');
     }
     const exposureMul = Lighting.exposureMultiplier ? Lighting.exposureMultiplier() : 1;
     renderer.toneMappingExposure = settings.brightness * exposureMul;
@@ -1166,6 +1181,7 @@ function applySettings(initial = false) {
     syncCheck('set-fps', settings.showFps);
     syncCheck('set-adaptive', settings.adaptiveRes);
     syncCheck('set-motionfx', settings.motionFX);
+    syncCheck('set-cine', settings.cine !== false);
     const presetBtns = document.querySelectorAll('.light-preset-btn');
     for (const b of presetBtns) {
         const cls = `light-preset-btn py-2 rounded-xl font-bold text-xs border ${b.dataset.preset === settings.lightPreset ? 'border-sky-400 bg-sky-500/20 text-sky-200' : 'border-slate-700 bg-slate-900 text-slate-400'}`;
@@ -1379,10 +1395,30 @@ function animate() {
 let fpsFrameCounter = 0;
 
 function renderFrame() {
-    const useBloom = useComposer && composer && settings.bloom &&
-        (settings.graphics === 'high' || settings.graphics === 'ultra');
-    if (useBloom) composer.render();
-    else renderer.render(scene, camera);
+    const gfxHigh = settings.graphics === 'high' || settings.graphics === 'ultra';
+    const useBloom = !!(settings.bloom && gfxHigh);
+    const useGrade = settings.cine !== false;
+    const usePost = useComposer && composer && settings.graphics !== 'low' && (useBloom || useGrade);
+
+    if (usePost) {
+        if (bloomPass) bloomPass.enabled = useBloom;
+        if (gradePass) {
+            const hpFactor = player.alive ? Math.max(0, 1 - player.hp / 42) : 0.9;
+            const damage = Math.min(1, hpFactor * 0.75 + (player.hurtPulse || 0) * 0.55);
+            const speedFactor = (player.alive && player.sprinting
+                ? Math.min(1, Math.hypot(player.vel.x, player.vel.z) / 10.6)
+                : 0) * (settings.motionFX === false ? 0 : 1);
+            updateGrade(gradePass, {
+                time: performance.now() / 1000,
+                damage,
+                speed: speedFactor,
+                enabled: useGrade && gfxHigh || (useGrade && settings.graphics === 'medium')
+            });
+        }
+        composer.render();
+    } else {
+        renderer.render(scene, camera);
+    }
 
     // --- first-person viewmodel: own scene/camera, drawn on top -----
     if (VM.scene && VM.camera) {
@@ -1431,22 +1467,43 @@ function updatePlayer(dt, sec) {
         }
     }
 
-    // --- crouch / slide state -------------------------------------
+    // --- posture: prone / crouch / stand ---------------------------
+    // The feet are the authoritative contact point. Changing eye height
+    // must never move the feet, otherwise standing up on a crate would
+    // drop the actor through its top surface (the old bug).
     const crouchKey = !!keysDown[settings.keys.crouch] || !!keysDown['ControlLeft'] || !!keysDown['KeyC'];
-    const feetY = player.pos.y - (player.crouched || player.sliding ? EYE_CROUCH : EYE_STAND);
+    const proneKey = !!keysDown[settings.keys.prone || 'KeyZ'];
+    const feetPosture = player.pos.y - player.eyeH;
 
-    if (crouchKey) {
-        player.crouched = true;
-    } else if (player.crouched && !player.sliding) {
-        // Ceiling clearance check before standing up.
-        const gap = World.clearanceAbove(player.pos.x, player.pos.z, feetY, 0.4);
-        if (gap > 1.72) player.crouched = false;
+    if (proneKey && !player.proneLatch && player.onGround && !player.sliding) {
+        player.proneLatch = true;
+        player.prone = !player.prone;
+        if (player.prone) {
+            AudioSys.playStep(surfaceAt(player.pos.x, player.pos.z));
+            Pools.particles(player.pos.clone().add(new THREE.Vector3(0, -1.6, 0)), 0xd6c2a1, 5, 2.2, { life: 0.45, size: 1.1, gravity: 4, drag: 2 });
+        }
     }
+    if (!proneKey) player.proneLatch = false;
+    if (crouchKey && player.prone) player.prone = false;
+
+    let wantEye = player.prone ? EYE_PRONE : (crouchKey || player.sliding) ? EYE_CROUCH : EYE_STAND;
+
+    // Blocked stand-up: only grow when there is real headroom at the feet.
+    if (wantEye > player.eyeH + 0.002) {
+        const gap = World.clearanceAbove(player.pos.x, player.pos.z, feetPosture, 0.42);
+        if (gap < wantEye + 0.08) wantEye = player.eyeH;
+    }
+    // Smooth the transition but keep the feet pinned.
+    const prevEye = player.eyeH;
+    player.eyeH = THREE.MathUtils.damp(player.eyeH, wantEye, 17, dt);
+    if (Math.abs(player.eyeH - prevEye) > 1e-5) player.pos.y += player.eyeH - prevEye;
+    player.crouched = player.eyeH < EYE_STAND - 0.08;
+    player.posture = player.prone ? 'prone' : player.crouched ? 'crouch' : 'stand';
 
     const wantSprint = !!keysDown[settings.keys.sprint] && !!keysDown[settings.keys.forward] &&
-        !player.aiming && !player.reloading && !player.crouched;
+        !player.aiming && !player.reloading && !player.crouched && !player.prone;
 
-    if (crouchKey && player.sprinting && player.onGround && !player.sliding) {
+    if (crouchKey && !player.prone && player.sprinting && player.onGround && !player.sliding) {
         player.sliding = true;
         player.slideTimer = 0.65;
         player.slideDir.set(-Math.sin(player.yaw), 0, -Math.cos(player.yaw)).normalize();
@@ -1459,9 +1516,11 @@ function updatePlayer(dt, sec) {
     }
     player.sprinting = wantSprint && !player.sliding;
 
-    const eyeH = (player.crouched || player.sliding) ? EYE_CROUCH : EYE_STAND;
-    let speed = player.sliding ? 12.5 : player.crouched ? 3.6 : player.sprinting ? 10.6 : 7.4;
-    if (player.aiming) speed *= 0.6;
+    let speed = player.sliding ? 12.5
+        : player.prone ? 1.25
+            : player.crouched ? 3.6
+                : player.sprinting ? 10.6 : 7.4;
+    if (player.aiming) speed *= player.prone ? 0.85 : 0.6;
 
     // Slope boost while sliding downhill.
     let slope = 0;
@@ -1500,6 +1559,7 @@ function updatePlayer(dt, sec) {
     else player.coyote = Math.max(0, player.coyote - dt);
 
     if (player.jumpBuffer > 0 && player.coyote > 0) {
+        player.prone = false;          // jumping always gets you off the ground
         player.vel.y = JUMP_SPEED;
         player.onGround = false;
         player.coyote = 0;
@@ -1509,7 +1569,7 @@ function updatePlayer(dt, sec) {
 
     player.vel.y -= GRAVITY * dt;
 
-    const feetBefore = player.pos.y - eyeH;
+    const feetBefore = player.pos.y - player.eyeH;
     const hitWall = World.moveSlide(player.pos, player.vel.x * dt, player.vel.z * dt, feetBefore, 0.45);
     if (hitWall) {
         // kill horizontal velocity into the wall so we don't "stick"
@@ -1518,22 +1578,28 @@ function updatePlayer(dt, sec) {
     }
     player.pos.y += player.vel.y * dt;
 
-    const groundY = World.getGroundY(player.pos.x, player.pos.z, Math.min(player.pos.y - eyeH, feetBefore + 0.4));
-    const feetNow = player.pos.y - eyeH;
+    const groundY = World.getGroundY(player.pos.x, player.pos.z, feetBefore);
+    const feetNow = player.pos.y - player.eyeH;
     player.wasOnGround = player.onGround;
 
     if (feetNow <= groundY + 0.001) {
         if (!player.onGround && player.vel.y < -6) {
-            player.landDip = 0.08;
-            AudioSys.playStep(surfaceAt(player.pos.x, player.pos.z));
+            player.landDip = 0.1;
+            const surfLand = surfaceAt(player.pos.x, player.pos.z);
+            AudioSys.playStep(surfLand);
+            if (settings.particles) {
+                const land = new THREE.Vector3(player.pos.x, groundY + 0.06, player.pos.z);
+                Pools.particles(land, 0xd6c2a1, 8, 2.6, { life: 0.45, size: 1.2, gravity: 4, drag: 2.2 });
+                Pools.smoke(land, { size: 0.22, life: 0.7, opacity: 0.26, growth: 3.2, vy: 0.2, color: 0xd9c9ac });
+            }
         }
-        player.pos.y = groundY + eyeH;
+        player.pos.y = groundY + player.eyeH;
         player.vel.y = 0;
         player.onGround = true;
         player.coyote = COYOTE_TIME;
     } else if (player.onGround && player.vel.y <= 0 && feetNow - groundY < 0.45) {
         // slope hugging — stick to ramps while walking downhill
-        player.pos.y = groundY + eyeH;
+        player.pos.y = groundY + player.eyeH;
         player.vel.y = 0;
         player.coyote = COYOTE_TIME;
     } else {
@@ -1545,6 +1611,9 @@ function updatePlayer(dt, sec) {
 
     player.onGround = player.onGround || (feetNow - groundY <= 0.02);
 
+    // --- hard guarantee: never end a frame inside solid geometry -----
+    World.unstick(player.pos, player.eyeH, 0.42, player.prone ? 0.62 : player.crouched ? 1.12 : 1.82);
+
     // --- camera ---------------------------------------------------
     const targetFov = player.scopeLvl === 1 ? 22 : player.scopeLvl === 2 ? 11
         : player.aiming ? settings.fov * 0.72
@@ -1554,10 +1623,18 @@ function updatePlayer(dt, sec) {
         camera.updateProjectionMatrix();
     }
 
+    player.hurtPulse = Math.max(0, (player.hurtPulse || 0) - dt * 2.6);
     player.shake = Math.max(0, player.shake - dt * 0.9);
     const sx = (Math.random() - 0.5) * player.shake;
     const sy = (Math.random() - 0.5) * player.shake;
-    camera.position.set(player.pos.x + sx, player.pos.y + sy, player.pos.z);
+    const planarNow = Math.hypot(player.vel.x, player.vel.z);
+    const idleBreath = Math.sin(sec * 1.7) * 0.007 * Math.max(0, 1 - planarNow / 3.5) *
+        (settings.motionFX === false ? 0 : 1);
+    camera.position.set(
+        player.pos.x + sx,
+        player.pos.y + sy - player.landDip * 0.45 + idleBreath + (player.prone ? -0.03 : 0),
+        player.pos.z
+    );
     const strafeRoll = ((keysDown[settings.keys.left] ? 1 : 0) - (keysDown[settings.keys.right] ? 1 : 0)) * 0.025 +
         (player.sliding ? 0.12 : 0);
     camera.rotation.set(player.pitch, player.yaw, THREE.MathUtils.lerp(camera.rotation.z, strafeRoll, dt * 10));
@@ -1579,7 +1656,19 @@ function updatePlayer(dt, sec) {
         player.stepT += dt * planarSpeed;
         if (player.stepT > 3.2) {
             player.stepT = 0;
-            AudioSys.playStep(surfaceAt(player.pos.x, player.pos.z));
+            const surf = surfaceAt(player.pos.x, player.pos.z);
+            AudioSys.playStep(surf);
+            if (settings.particles) {
+                const foot = tmpVecC.set(player.pos.x, player.pos.y - player.eyeH + 0.06, player.pos.z);
+                const dusty = surf === 'sand' || surf === 'concrete';
+                Pools.smoke(foot, {
+                    size: 0.1, life: 0.5, opacity: dusty ? 0.2 : 0.12, growth: 2.2,
+                    vy: 0.25, color: dusty ? 0xd6c2a1 : 0xb9c2cc
+                });
+                if (player.sprinting && dusty) {
+                    Pools.particles(foot, 0xd6c2a1, 3, 1.6, { life: 0.4, size: 0.9, gravity: 3, drag: 2 });
+                }
+            }
         }
     }
 
@@ -1605,7 +1694,9 @@ function updatePlayer(dt, sec) {
         reloadProgress: player.reloading ? (sec - player.reloadStart) / player.reloadDur : 0,
         time: sec,
         category: stats ? stats.cat : 'pistol',
-        adsAmount: player.ads
+        adsAmount: player.ads,
+        prone: player.prone,
+        crouchAmount: player.crouched && !player.prone ? 1 : 0
     });
 
     // Scope parallax: hide the gun body while fully scoped.
@@ -1945,6 +2036,8 @@ function bindEvents() {
     $('set-adaptive').onchange = (e) => { settings.adaptiveRes = e.target.checked; applySettings(); scheduleSave(); };
     const motionEl = $('set-motionfx');
     if (motionEl) motionEl.onchange = (e) => { settings.motionFX = e.target.checked; applySettings(); scheduleSave(); };
+    const cineEl = $('set-cine');
+    if (cineEl) cineEl.onchange = (e) => { settings.cine = e.target.checked; applySettings(); scheduleSave(); };
     document.querySelectorAll('.light-preset-btn').forEach((b) => {
         b.onclick = () => {
             settings.lightPreset = b.dataset.preset;

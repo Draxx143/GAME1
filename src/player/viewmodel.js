@@ -468,6 +468,9 @@ export function buildWeaponModel(WEAPONS, id, level = 1, skinAccent = null) {
         if (w.silenced && level < 5) suppressor(g, -0.2, 0.02, 0.14);
         if (accent) box(g, 0.044, 0.006, 0.09, 0, 0.047, 0.02, accent);
         box(g, 0.005, 0.006, 0.005, 0, 0.05, -0.09, MATS.tritium);
+        // under-barrel weapon light
+        box(g, 0.02, 0.018, 0.05, 0, -0.03, -0.06, MATS.gunmetal);
+        cyl(g, 0.011, 0.011, 0.01, 0, -0.03, -0.085, MATS.lampCool, Math.PI / 2, 0, 8);
         void slide;
         layoutHands('pistol', w.cat);
         return;
@@ -558,6 +561,14 @@ export function buildWeaponModel(WEAPONS, id, level = 1, skinAccent = null) {
     // Sling loop
     torus(g, 0.012, 0.003, 0.03, -0.02, 0.24, MATS.metal, Math.PI * 1.4, Math.PI / 2);
 
+    // --- tactical accessories: clamped weapon light + fabric sling ----
+    box(g, 0.024, 0.022, 0.07, -0.033, 0.006, -0.3 - bodyLen * 0.12, MATS.gunmetal);
+    cyl(g, 0.015, 0.015, 0.012, -0.033, 0.006, -0.34 - bodyLen * 0.12, MATS.lampCool, Math.PI / 2, 0, 10);
+    box(g, 0.026, 0.03, 0.02, -0.033, 0.006, -0.26 - bodyLen * 0.12, MATS.gunmetal);  // mount
+    box(g, 0.014, 0.006, 0.22, 0.028, -0.045, 0.16, MATS.cable, 0, 0.22, 0.1);        // rear sling run
+    box(g, 0.014, 0.006, 0.2, -0.028, -0.02, -0.2, MATS.cable, 0, -0.18, -0.08);      // front sling run
+    box(g, 0.058, 0.014, 0.02, 0, 0.0, -0.02, MATS.gunmetal);                         // magwell flare
+
     layoutHands(w.cat, w.cat);
 }
 
@@ -626,10 +637,13 @@ export function animateViewmodel(s) {
     if (!VM._ready) return;
     const { ads, sprinting, crouch, recoilPos, swayX, swayY, landDip, equipAnim, inspectAnim,
         knifeAnim, bobX, bobY, reloading, reloadProgress, time, category } = s;
+    // posture: prone tucks the weapon in and cants it, crouch hugs it slightly
+    const proneK = s.prone ? 1 : 0;
+    const crouchK = s.crouchAmount ? 1 : (crouch ? 1 : 0);
 
-    const baseX = THREE.MathUtils.lerp(0.24, 0.0, ads);
-    const baseY = THREE.MathUtils.lerp(-0.22, -0.095, ads);
-    const baseZ = THREE.MathUtils.lerp(-0.42, -0.32, ads);
+    const baseX = THREE.MathUtils.lerp(0.24, 0.0, ads) + proneK * 0.015 - crouchK * 0.008;
+    const baseY = THREE.MathUtils.lerp(-0.22, -0.095, ads) - proneK * 0.075 - crouchK * 0.012;
+    const baseZ = THREE.MathUtils.lerp(-0.42, -0.32, ads) + proneK * 0.085 - crouchK * 0.01;
 
     VM.root.position.set(
         baseX + bobX + swayX + Math.sin(time * 1.5) * 0.004 - Math.sin(knifeAnim * Math.PI) * 0.18 + (sprinting ? -0.08 : 0),
@@ -637,9 +651,9 @@ export function animateViewmodel(s) {
         baseZ + recoilPos - Math.sin(knifeAnim * Math.PI) * 0.22
     );
     VM.root.rotation.set(
-        recoilPos * 1.4 + (sprinting ? 0.55 : 0) - equipAnim * 0.6,
-        (sprinting ? 0.65 : 0) + Math.sin(inspectAnim * Math.PI * 2) * 0.65 + Math.sin(knifeAnim * Math.PI) * 0.9,
-        (crouch && !ads ? 0.18 : 0) + Math.sin(inspectAnim * Math.PI) * 0.5
+        recoilPos * 1.4 + (sprinting ? 0.55 : 0) - equipAnim * 0.6 + proneK * 0.16 + crouchK * 0.03,
+        (sprinting ? 0.65 : 0) + Math.sin(inspectAnim * Math.PI * 2) * 0.65 + Math.sin(knifeAnim * Math.PI) * 0.9 + proneK * 0.1,
+        (crouch && !ads ? 0.18 : 0) + Math.sin(inspectAnim * Math.PI) * 0.5 + proneK * 0.22
     );
 
     // Slide reciprocation synced with visual recoil.

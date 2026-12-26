@@ -45,14 +45,14 @@ export function statsFor(id, level) {
 
 export const DEFAULT_KEYS = {
     forward: 'KeyW', backward: 'KeyS', left: 'KeyA', right: 'KeyD',
-    jump: 'Space', sprint: 'ShiftLeft', crouch: 'ControlLeft',
+    jump: 'Space', sprint: 'ShiftLeft', crouch: 'ControlLeft', prone: 'KeyZ',
     reload: 'KeyR', shop: 'KeyB', inspect: 'KeyF', scoreboard: 'Tab',
     slot1: 'Digit1', slot2: 'Digit2', slot3: 'Digit3', slot4: 'Digit4', slot5: 'Digit5'
 };
 
 export const KEY_LABELS = {
     forward: 'جلو', backward: 'عقب', left: 'چپ', right: 'راست',
-    jump: 'پرش', sprint: 'دویدن تاکتیکی (Sprint)', crouch: 'نشستن / اسلاید',
+    jump: 'پرش', sprint: 'دویدن تاکتیکی (Sprint)', crouch: 'نشستن / اسلاید', prone: 'دَراز کشیدن (Prone)',
     reload: 'تعویض خشاب', shop: 'فروشگاه', inspect: 'بازرسی سلاح', scoreboard: 'جدول امتیازات',
     slot1: 'اسلات 1 (سلاح اصلی)', slot2: 'اسلات 2 (کلت)', slot3: 'اسلات 3 (چاقو)',
     slot4: 'اسلات 4 (نارنجک)', slot5: 'اسلات 5 (مدکیت)'

@@ -373,6 +373,53 @@ press('Space', false);
 tick(60);
 check('player lands again (onGround)', p.onGround === true);
 
+// 7b) Posture on an elevated platform: standing up must never drop the
+//     actor through the crate it is standing on (the reported bug).
+const crate = dbg.world.crates.find((c) => !c.broken);
+const crateTop = crate.size.h;
+p.pos.set(crate.center.x, crateTop + 1.72, crate.center.z);
+p.eyeH = 1.72;
+p.vel.set(0, 0, 0);
+p.onGround = true;
+tick(6);
+const feetOnCrate = p.pos.y - p.eyeH;
+check('player settles on top of a crate', Math.abs(feetOnCrate - crateTop) < 0.06, `feet=${feetOnCrate.toFixed(2)} top=${crateTop.toFixed(2)}`);
+
+press('ControlLeft', true);
+tick(14);
+const feetCrouched = p.pos.y - p.eyeH;
+check('crouching on a platform keeps the feet on the surface', Math.abs(feetCrouched - crateTop) < 0.06, `feet=${feetCrouched.toFixed(2)} top=${crateTop.toFixed(2)}`);
+
+press('ControlLeft', false);
+tick(16);
+const feetStood = p.pos.y - p.eyeH;
+check('standing up on a platform does not clip inside it',
+    Math.abs(feetStood - crateTop) < 0.08 && p.eyeH > 1.55,
+    `feet=${feetStood.toFixed(2)} top=${crateTop.toFixed(2)} eye=${p.eyeH.toFixed(2)}`);
+
+// 7c) Prone toggle
+press('KeyZ', true);
+tick(3);
+press('KeyZ', false);
+tick(22);
+check('prone drops the eye line and keeps the feet grounded',
+    p.posture === 'prone' && Math.abs((p.pos.y - p.eyeH) - crateTop) < 0.08 && p.eyeH < 0.6,
+    `posture=${p.posture} eye=${p.eyeH.toFixed(2)}`);
+press('KeyZ', true);
+tick(3);
+press('KeyZ', false);
+tick(26);
+check('getting up from prone restores standing eye height',
+    p.posture === 'stand' && p.eyeH > 1.6 && Math.abs((p.pos.y - p.eyeH) - crateTop) < 0.1,
+    `posture=${p.posture} eye=${p.eyeH.toFixed(2)} feet=${(p.pos.y - p.eyeH).toFixed(2)}`);
+
+// back to flat ground for the remaining physics checks
+p.pos.set(0, 1.72, 30);
+p.eyeH = 1.72;
+p.posture = 'stand';
+p.vel.set(0, 0, 0);
+tick(4);
+
 // 8) Aim / scope
 mouse('mousedown', 2);
 tick(4);
@@ -411,6 +458,9 @@ check('no mid-air double jump once coyote expires',
 tick(60);
 
 // 8c) Jump buffering: a jump pressed just before landing executes on contact
+//     (combat state is reset so a bot killing us mid-test cannot mask physics)
+p.hp = 100;
+p.alive = true;
 p.pos.set(0, 0.45 + 1.72, 30);
 p.vel.set(0, -6, 0);
 p.onGround = false;
