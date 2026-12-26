@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>STRIKE ZONE: PROTOCOL | ULTRA EDITION</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Vazirmatn Font -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;600;700;900&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/src/styles.css">
+</head>
+<body>
+    <canvas id="game-canvas"></canvas>
+
+    <!-- Vignettes & Sniper Scope -->
+    <div id="damage-vignette"></div>
+    <div id="lowhp-vignette"></div>
+    <div id="sniper-scope" class="hidden">
+        <div class="glare"></div>
+        <svg class="absolute inset-0 w-full h-full" viewBox="0 0 1000 1000" preserveAspectRatio="xMidYMid slice">
+            <line x1="0" y1="500" x2="1000" y2="500" stroke="#000" stroke-width="1.6"/>
+            <line x1="500" y1="0" x2="500" y2="1000" stroke="#000" stroke-width="1.6"/>
+            <line x1="0" y1="500" x2="360" y2="500" stroke="#000" stroke-width="6"/>
+            <line x1="640" y1="500" x2="1000" y2="500" stroke="#000" stroke-width="6"/>
+            <line x1="500" y1="640" x2="500" y2="1000" stroke="#000" stroke-width="6"/>
+            <circle cx="460" cy="500" r="2.2" fill="#000"/><circle cx="420" cy="500" r="2.2" fill="#000"/>
+            <circle cx="540" cy="500" r="2.2" fill="#000"/><circle cx="580" cy="500" r="2.2" fill="#000"/>
+            <circle cx="500" cy="540" r="2.2" fill="#000"/><circle cx="500" cy="580" r="2.2" fill="#000"/>
+            <circle cx="500" cy="460" r="2.2" fill="#000"/><circle cx="500" cy="420" r="2.2" fill="#000"/>
+            <circle cx="500" cy="500" r="2.4" fill="#ef4444"/>
+        </svg>
+        <div id="scope-zoom-label" class="absolute bottom-8 left-1/2 -translate-x-1/2 text-amber-400 font-black text-xs tracking-[0.25em] bg-black/70 border border-amber-500/30 px-4 py-1.5 rounded-full ltr">OPTIC 4.0x</div>
+    </div>
+
+    <div id="mobile-notice" class="hidden fixed inset-0 z-[60] bg-slate-950/97 flex items-center justify-center p-6 text-center">
+        <div class="glass-panel rounded-2xl max-w-sm w-full p-6 border border-amber-500/40">
+            <div class="text-3xl mb-3">🖥️</div>
+            <h3 class="text-lg font-black text-white mb-2">این بازی برای موس و کیبورد طراحی شده است</h3>
+            <p class="text-sm text-slate-300 leading-relaxed">کنترل‌های لمسی در این نسخه فعال نیست. لطفاً با رایانه و صفحه‌نمایش بزرگ‌تر وارد شوید تا تجربه‌ی کامل تاکتیکی را داشته باشید.</p>
+            <button id="btn-mobile-continue" class="mt-5 px-5 py-2 rounded-xl bg-amber-500 text-slate-950 font-black text-sm">ادامه در هر حال</button>
+        </div>
+    </div>
+
+    <!-- ==================== START MENU ==================== -->
+    <div id="start-menu" class="fixed inset-0 z-30 flex items-center justify-start px-8 md:px-20 bg-gradient-to-l from-slate-950/90 via-slate-950/45 to-transparent">
+        <div class="max-w-lg w-full anim-slide">
+            <div class="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-amber-500/15 border border-amber-400/50 text-amber-300 text-xs font-black tracking-widest mb-4 ltr">
+                <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+                ULTRA EDITION
+            </div>
+            <h1 class="text-4xl md:text-6xl font-black text-white leading-none ltr text-right" style="text-shadow: 0 6px 32px rgba(0,0,0,0.85);">
+                STRIKE ZONE
+                <span class="block text-2xl md:text-3xl text-amber-400 font-extrabold tracking-[0.28em] mt-2">PROTOCOL</span>
+            </h1>
+            <p class="text-slate-200/90 text-sm md:text-base mt-5 mb-10 leading-relaxed max-w-md">
+                تجربه شوتر تاکتیکی سه‌بعدی با نورپردازی PBR، انیمیشن‌های روان سلاح و شخصیت‌ها، فیزیک پویا و نبردهای پرهیجان تک‌نفره و مولتی‌پلیر.
+            </p>
+            <!-- EXACTLY 3 MAIN BUTTONS -->
+            <div class="flex flex-col gap-3.5 w-full max-w-xs">
+                <button id="btn-start" class="tactical-btn bg-gradient-to-r from-amber-500 via-orange-500 to-amber-500 hover:brightness-110 text-slate-950 font-black text-lg py-4 px-8 flex items-center justify-between shadow-[0_0_28px_rgba(245,158,11,0.45)]">
+                    <span>شروع</span>
+                    <svg class="w-6 h-6 rotate-180" fill="none" stroke="currentColor" stroke-width="2.6" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 7l5 5m0 0l-5 5m5-5H6"/></svg>
+                </button>
+                <button id="btn-settings-main" class="tactical-btn glass-panel hover:bg-slate-800/90 text-white font-bold text-lg py-3.5 px-8 flex items-center justify-between border border-slate-500/40 hover:border-cyan-400/70">
+                    <span>تنظیمات</span>
+                    <svg class="w-5 h-5 text-cyan-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+                </button>
+                <button id="btn-exit" class="tactical-btn glass-panel hover:bg-red-950/75 text-red-300 font-bold text-lg py-3.5 px-8 flex items-center justify-between border border-red-900/50 hover:border-red-500/70">
+                    <span>خروج</span>
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"/></svg>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== MODE SELECT ==================== -->
+    <div id="mode-select-menu" class="hidden fixed inset-0 z-30 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+        <div class="glass-panel rounded-2xl max-w-4xl w-full p-6 md:p-8 anim-fade">
+            <div class="flex items-center justify-between mb-6 border-b border-white/10 pb-4">
+                <div>
+                    <h2 class="text-2xl md:text-3xl font-black text-white">انتخاب حالت بازی</h2>
+                    <p class="text-slate-400 text-sm mt-1">حالت عملیاتی خود را مشخص کنید</p>
+                </div>
+                <button id="btn-mode-back" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-sm transition">بازگشت</button>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div id="card-endless" class="glass-card rounded-2xl p-6 cursor-pointer flex flex-col justify-between group border-amber-500/25">
+                    <div>
+                        <div class="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 mb-4 group-hover:scale-110 transition">
+                            <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17.657 18.657A8 8 0 016.343 7.343S7 9 9 10c0-2 .5-5 2.986-7C14 5 16.09 5.777 17.656 7.343A7.975 7.975 0 0120 13a7.975 7.975 0 01-2.343 5.657z"/></svg>
+                        </div>
+                        <h3 class="text-xl font-black text-white group-hover:text-amber-400 transition">مود بینهایت (Endless Wave)</h3>
+                        <p class="text-slate-300 text-sm mt-2 leading-relaxed">در برابر امواج پی‌درپی دشمنان مفصل‌دار (سرباز، سریع، زرهی، تیرانداز) مقاومت کنید.</p>
+                        <ul class="mt-4 space-y-2 text-xs text-slate-400">
+                            <li>• پول اولیه: <span class="ltr text-amber-300 font-bold">$500</span> • پاداش هر موج: <span class="ltr text-amber-300">1000 + (wave-1)×250</span></li>
+                            <li>• پاداش هر کیل: دقیقاً <span class="ltr text-emerald-300 font-bold">5% (0.05)</span> پول همان موج</li>
+                            <li>• 10 ثانیه استراحت بین موج‌ها (فروشگاه فقط در زمان استراحت باز است)</li>
+                            <li>• قابلیت ارتقای سلاح‌ها تا سطح 5 با ظاهر متالیک و درخشان</li>
+                        </ul>
+                    </div>
+                    <div class="mt-6 pt-4 border-t border-white/10 text-amber-400 font-black text-sm flex justify-between">
+                        <span>ورود به مود بینهایت</span><span>←</span>
+                    </div>
+                </div>
+                <div id="card-multiplayer" class="glass-card rounded-2xl p-6 cursor-pointer flex flex-col justify-between group border-cyan-500/25">
+                    <div>
+                        <div class="w-12 h-12 rounded-xl bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center text-cyan-400 mb-4 group-hover:scale-110 transition">
+                            <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+                        </div>
+                        <h3 class="text-xl font-black text-white group-hover:text-cyan-400 transition">نبرد تیمی دث‌مچ (بات هوشمند / آنلاین)</h3>
+                        <p class="text-slate-300 text-sm mt-2 leading-relaxed">نبرد تیمی CT مقابل T با بات‌های هوشمند و توازن خودکار تیم‌ها. همگام‌سازی آنلاین در فاز شبکه‌ای فعال می‌شود.</p>
+                        <ul class="mt-4 space-y-2 text-xs text-slate-400">
+                            <li>• پول اولیه: <span class="ltr text-cyan-300 font-bold">$1200</span> • جایزه برد مچ: <span class="ltr text-cyan-300 font-bold">$2000</span></li>
+                            <li>• پاداش هر کیل: دقیقاً <span class="ltr text-emerald-300 font-bold">10% (0.1)</span> جایزه دست (<span class="ltr">$200</span>)</li>
+                            <li>• شاپ زون هولوگرافیک در اسپاون هر تیم (خرید در کل طول مچ)</li>
+                            <li>• هدف: 30 کیل یا بیشترین امتیاز در پایان تایمر</li>
+                        </ul>
+                    </div>
+                    <div class="mt-6 pt-4 border-t border-white/10 text-cyan-400 font-black text-sm flex justify-between">
+                        <span>ورود به لابی مولتی‌پلیر</span><span>←</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== MULTIPLAYER LOBBY ==================== -->
+    <div id="mp-lobby" class="hidden fixed inset-0 z-30 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm overflow-y-auto">
+        <div class="glass-panel rounded-2xl max-w-3xl w-full p-6 md:p-8 anim-fade my-auto">
+            <div class="flex items-center justify-between mb-4 border-b border-white/10 pb-4">
+                <div>
+                    <h2 class="text-2xl font-black text-white">لابی مولتی‌پلیر دث‌مچ</h2>
+                    <div class="flex items-center gap-2 mt-1 text-xs text-slate-400">
+                        <span>شناسه شما:</span>
+                        <span id="mp-userid" class="ltr bg-slate-800 px-2 py-0.5 rounded text-cyan-300 font-mono">...</span>
+                        <button id="btn-copy-uid" class="text-amber-400 hover:underline font-bold">کپی</button>
+                    </div>
+                </div>
+                <button id="btn-mp-back" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-sm transition">بازگشت</button>
+            </div>
+            <div class="mb-4 p-3 rounded-xl text-xs bg-cyan-500/10 border border-cyan-500/30 text-cyan-200">
+                حالت فعلی: تمرین آفلاین با بات‌های هوشمند. کد اتاق فقط برای همگام‌سازی محلی استفاده می‌شود و اتصال شبکه‌ای در به‌روزرسانی بعدی فعال خواهد شد.
+            </div>
+            <div id="mp-status-banner" class="hidden mb-4 p-3 rounded-xl text-xs font-bold bg-amber-500/15 border border-amber-500/40 text-amber-300"></div>
+
+            <div id="mp-setup-view" class="space-y-5">
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                        <label class="block text-xs text-slate-400 mb-1.5 font-bold">نام بازیکن</label>
+                        <input id="mp-player-name" type="text" maxlength="16" value="Ghost" class="w-full bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-xl px-4 py-2.5 text-white outline-none text-sm">
+                    </div>
+                    <div>
+                        <label class="block text-xs text-slate-400 mb-1.5 font-bold">انتخاب تیم</label>
+                        <div class="grid grid-cols-2 gap-2">
+                            <button id="btn-team-ct" class="py-2.5 rounded-xl font-black text-sm border-2 border-cyan-400 bg-cyan-500/20 text-cyan-300">CT</button>
+                            <button id="btn-team-t" class="py-2.5 rounded-xl font-black text-sm border border-slate-700 bg-slate-900 text-slate-400">T</button>
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-xs text-slate-400 mb-1.5 font-bold">تعداد بات در هر تیم: <span id="mp-bot-count-val" class="text-amber-400 ltr">3</span></label>
+                        <input id="mp-bot-count" type="range" min="0" max="5" value="3" class="w-full mt-2.5">
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div class="glass-card rounded-xl p-5 flex flex-col justify-between">
+                        <div>
+                            <h3 class="font-black text-white mb-1">ساخت مچ آفلاین (میزبان)</h3>
+                            <p class="text-xs text-slate-400 mb-4">کد 5 حرفی بسازید؛ بات‌ها به‌صورت متوازن بین دو تیم تقسیم می‌شوند.</p>
+                        </div>
+                        <button id="btn-host-room" class="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-black text-sm hover:brightness-110 transition">ساخت اتاق</button>
+                    </div>
+                    <div class="glass-card rounded-xl p-5 flex flex-col justify-between">
+                        <div>
+                            <h3 class="font-black text-white mb-1">ورود به اتاق (آفلاین)</h3>
+                            <input id="mp-room-input" type="text" maxlength="5" placeholder="مثلاً: X7K2P" class="w-full bg-slate-900 border border-slate-700 focus:border-amber-400 rounded-xl px-4 py-2 text-center uppercase tracking-[0.35em] font-black text-white outline-none mb-3 mt-1 ltr">
+                        </div>
+                        <button id="btn-join-room" class="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-sm transition">ورود به اتاق</button>
+                    </div>
+                </div>
+            </div>
+
+            <div id="mp-room-view" class="hidden space-y-5">
+                <div class="flex flex-wrap items-center justify-between gap-3 bg-slate-900/90 border border-slate-700 rounded-xl p-4">
+                    <div>
+                        <span class="text-xs text-slate-400 block">کد اتاق:</span>
+                        <span id="mp-room-code-display" class="text-3xl font-black tracking-[0.3em] text-amber-400 ltr">-----</span>
+                    </div>
+                    <div class="flex gap-2">
+                        <button id="btn-copy-code" class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-cyan-300">کپی کد</button>
+                        <button id="btn-leave-room" class="px-4 py-2 rounded-lg bg-red-900/50 hover:bg-red-800/70 text-xs font-bold text-red-200">خروج از اتاق</button>
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div class="bg-cyan-950/30 border border-cyan-500/30 rounded-xl p-4">
+                        <h4 class="font-black text-cyan-300 text-sm mb-2">تیم CT</h4>
+                        <ul id="mp-list-ct" class="space-y-1.5 text-sm min-h-[110px]"></ul>
+                    </div>
+                    <div class="bg-orange-950/30 border border-orange-500/30 rounded-xl p-4">
+                        <h4 class="font-black text-orange-300 text-sm mb-2">تیم T</h4>
+                        <ul id="mp-list-t" class="space-y-1.5 text-sm min-h-[110px]"></ul>
+                    </div>
+                </div>
+                <div class="flex justify-end">
+                    <button id="btn-start-mp" class="px-8 py-3 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 text-slate-950 font-black text-base shadow-lg hover:brightness-110 transition">شروع مچ دث‌مچ</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== IN-GAME HUD ==================== -->
+    <div id="hud" class="hidden fixed inset-0 z-10 pointer-events-none">
+        <!-- Floating Damage Numbers Layer -->
+        <div id="damage-numbers" class="fixed inset-0 pointer-events-none overflow-hidden"></div>
+
+        <!-- Top Right: Kill Feed & FPS -->
+        <div class="absolute top-4 right-4 flex flex-col items-end gap-2">
+            <div id="fps-counter" class="hidden px-2.5 py-1 rounded-lg bg-black/65 border border-white/10 text-emerald-400 text-xs font-mono ltr">FPS: 60</div>
+            <div id="kill-feed" class="flex flex-col gap-1.5 items-end"></div>
+        </div>
+
+        <!-- Top Center: Wave / TDM Info -->
+        <div class="absolute top-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2">
+            <div id="hud-endless-bar" class="hidden glass-panel rounded-xl px-6 py-2 flex items-center gap-6 border border-amber-500/35">
+                <div class="text-center"><span class="text-[10px] text-slate-400 block">موج</span><span id="hud-wave" class="text-xl font-black text-amber-400 ltr">1</span></div>
+                <div class="h-7 w-px bg-white/15"></div>
+                <div class="text-center"><span class="text-[10px] text-slate-400 block">دشمن باقی‌مانده</span><span id="hud-enemies-left" class="text-xl font-black text-red-400 ltr">0</span></div>
+                <div class="h-7 w-px bg-white/15"></div>
+                <div class="text-center"><span class="text-[10px] text-slate-400 block">پاداش موج</span><span id="hud-wave-payout" class="text-base font-black text-emerald-400 ltr">$1000</span></div>
+            </div>
+            <div id="hud-tdm-bar" class="hidden glass-panel rounded-xl px-6 py-2 flex items-center gap-6 border border-cyan-500/35">
+                <div class="text-center min-w-[54px]"><span class="text-[10px] text-cyan-300 font-black block">CT</span><span id="hud-score-ct" class="text-2xl font-black text-cyan-400 ltr">0</span></div>
+                <div class="text-center px-2">
+                    <span id="hud-tdm-timer" class="text-xl font-black text-white ltr block">04:00</span>
+                    <span class="text-[10px] text-slate-400">هدف 30</span>
+                </div>
+                <div class="text-center min-w-[54px]"><span class="text-[10px] text-orange-300 font-black block">T</span><span id="hud-score-t" class="text-2xl font-black text-orange-400 ltr">0</span></div>
+            </div>
+
+            <div id="rest-timer-banner" class="hidden glass-panel rounded-2xl px-8 py-3 border-2 border-amber-400/80 text-center mt-1 pointer-events-auto">
+                <div class="text-xs font-black text-amber-300">زمان استراحت • فروشگاه آزاد است</div>
+                <div id="rest-timer-num" class="text-4xl font-black text-white ltr my-0.5">10</div>
+                <button id="btn-skip-rest" class="px-3 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/45 text-amber-200 text-xs font-bold transition">شروع فوری موج</button>
+            </div>
+
+            <div id="shop-prompt" class="hidden px-4 py-1.5 rounded-full bg-emerald-500/20 border border-emerald-400/70 text-emerald-200 text-xs font-black shadow-lg">
+                فروشگاه: کلید <span id="shop-key-hint" class="ltr bg-emerald-400 text-slate-950 px-1.5 py-0.5 rounded mx-1">B</span>
+            </div>
+
+            <div id="streak-banner" class="hidden mt-4 text-3xl font-black tracking-widest text-amber-400 ltr" style="text-shadow: 0 4px 20px rgba(245,158,11,0.8);"></div>
+            <div id="hud-toast" class="hidden px-5 py-2 rounded-xl bg-black/80 border border-white/20 text-white text-sm font-bold shadow-xl"></div>
+        </div>
+
+        <!-- Center: Dynamic Crosshair, Hitmarker, Damage Arc -->
+        <div id="crosshair" class="pointer-events-none">
+            <div id="ch-t"></div>
+            <div id="ch-b"></div>
+            <div id="ch-l"></div>
+            <div id="ch-r"></div>
+            <div id="ch-d"></div>
+        </div>
+        <div id="hitmarker" class="hidden fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none">
+            <div class="hm-line" style="transform: translate(-12px, -8px) rotate(45deg);"></div>
+            <div class="hm-line" style="transform: translate(1px, -8px) rotate(-45deg);"></div>
+            <div class="hm-line" style="transform: translate(-12px, 6px) rotate(-45deg);"></div>
+            <div class="hm-line" style="transform: translate(1px, 6px) rotate(45deg);"></div>
+        </div>
+        <div id="damage-arc-wrap" class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-56 h-56 pointer-events-none opacity-0 transition-opacity duration-200">
+            <svg viewBox="0 0 200 200" class="w-full h-full">
+                <path d="M 65 22 A 86 86 0 0 1 135 22" fill="none" stroke="#ef4444" stroke-width="8" stroke-linecap="round"/>
+            </svg>
+        </div>
+
+        <!-- Reload Bar -->
+        <div id="reload-bar-wrap" class="hidden fixed top-[57%] left-1/2 -translate-x-1/2 w-36 bg-black/70 border border-white/20 rounded-full h-2 overflow-hidden">
+            <div id="reload-bar-fill" class="h-full bg-amber-400 w-0"></div>
+        </div>
+
+        <!-- Respawn Overlay -->
+        <div id="respawn-overlay" class="hidden fixed inset-0 bg-red-950/45 flex flex-col items-center justify-center backdrop-blur-[2px]">
+            <div class="text-3xl font-black text-red-400 mb-2">کشته شدید!</div>
+            <div class="text-white text-lg font-bold">بازگشت تا <span id="respawn-timer" class="ltr text-amber-400 text-2xl mx-1">3</span> ثانیه دیگر...</div>
+        </div>
+
+        <!-- Pointer Lock Overlay -->
+        <div id="pointer-lock-overlay" class="hidden fixed inset-0 bg-black/40 flex items-center justify-center pointer-events-auto cursor-pointer">
+            <div class="glass-panel rounded-2xl px-8 py-5 text-center border border-amber-400/50">
+                <div class="text-xl font-black text-white">برای ادامه بازی کلیک کنید</div>
+                <div class="text-xs text-slate-300 mt-1">ESC: توقف • F: بازرسی سلاح • Shift+Ctrl: اسلاید تاکتیکی</div>
+            </div>
+        </div>
+
+        <!-- Bottom Left: Minimap + HP & Armor (Warzone/CS2) -->
+        <div class="absolute bottom-5 left-5 flex items-end gap-3">
+            <div class="glass-panel rounded-full p-1.5 border-2 border-white/15 shadow-2xl">
+                <canvas id="minimap-canvas" width="140" height="140" class="rounded-full block bg-slate-950/90"></canvas>
+            </div>
+            <div class="glass-panel rounded-2xl p-3.5 w-52 space-y-2.5 border border-white/10">
+                <div>
+                    <div class="flex justify-between text-xs font-black mb-1">
+                        <span class="text-emerald-400">+ سلامت</span>
+                        <span id="hud-hp-text" class="text-base text-white ltr">100</span>
+                    </div>
+                    <div class="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
+                        <div id="hud-hp-bar" class="h-full bg-gradient-to-r from-emerald-500 to-green-400 transition-all duration-150" style="width:100%"></div>
+                    </div>
+                </div>
+                <div>
+                    <div class="flex justify-between text-xs font-black mb-1">
+                        <span class="text-cyan-400">🛡 زره</span>
+                        <span id="hud-armor-text" class="text-sm text-cyan-200 ltr">0</span>
+                    </div>
+                    <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                        <div id="hud-armor-bar" class="h-full bg-gradient-to-r from-cyan-500 to-blue-400 transition-all duration-150" style="width:0%"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Bottom Right: Money, Slots 1-5, Weapon & Ammo -->
+        <div class="absolute bottom-5 right-5 flex flex-col items-end gap-2">
+            <div class="relative glass-panel rounded-xl px-4 py-1 border border-emerald-500/40">
+                <span id="hud-money" class="text-2xl font-black text-emerald-400 ltr">$500</span>
+                <div id="money-popups" class="absolute -top-6 right-2 pointer-events-none"></div>
+            </div>
+            <div class="flex items-center gap-1.5 text-xs font-black ltr">
+                <span id="slot-ind-1" class="glass-panel px-2 py-1 rounded-lg text-slate-400">1</span>
+                <span id="slot-ind-2" class="glass-panel px-2 py-1 rounded-lg text-slate-400">2</span>
+                <span id="slot-ind-3" class="glass-panel px-2 py-1 rounded-lg text-slate-400">3</span>
+                <span id="slot-ind-4" class="glass-panel px-2 py-1 rounded-lg text-amber-300">4 💣<b id="hud-grenades">0</b></span>
+                <span id="slot-ind-5" class="glass-panel px-2 py-1 rounded-lg text-emerald-300">5 ➕<b id="hud-medkits">0</b></span>
+            </div>
+            <div class="glass-panel rounded-2xl px-5 py-3 min-w-[235px] border border-white/10 text-left">
+                <div class="flex items-center justify-between gap-3 mb-0.5">
+                    <span id="hud-weapon-lvl" class="text-[10px] font-black bg-amber-500/20 text-amber-300 border border-amber-500/40 px-2 py-0.5 rounded-full ltr">LVL 1</span>
+                    <span id="hud-weapon-name" class="text-base font-black text-white ltr">Glock-18</span>
+                </div>
+                <div class="flex items-baseline justify-end gap-1.5 ltr">
+                    <span id="hud-ammo-mag" class="text-3xl font-black text-amber-400">20</span>
+                    <span class="text-slate-500 text-lg">/</span>
+                    <span id="hud-ammo-res" class="text-lg font-bold text-slate-300">100</span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== SHOP MODAL ==================== -->
+    <div id="shop-modal" class="hidden fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
+        <div class="glass-panel rounded-2xl max-w-5xl w-full max-h-[88vh] flex flex-col overflow-hidden anim-fade border border-amber-500/35">
+            <div class="flex items-center justify-between px-6 py-4 border-b border-white/10 bg-slate-900/70">
+                <div class="flex items-center gap-4">
+                    <h2 class="text-2xl font-black text-white">فروشگاه تاکتیکی</h2>
+                    <span id="shop-balance" class="px-4 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 font-black text-lg ltr">$1000</span>
+                </div>
+                <button id="btn-close-shop" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-sm transition">بستن (ESC / B)</button>
+            </div>
+            <div class="flex flex-wrap gap-1.5 px-6 py-3 bg-slate-950/60 border-b border-white/10 text-sm font-bold">
+                <button data-tab="knife" class="shop-tab px-4 py-2 rounded-xl">چاقو</button>
+                <button data-tab="pistol" class="shop-tab px-4 py-2 rounded-xl">کلت</button>
+                <button data-tab="smg" class="shop-tab px-4 py-2 rounded-xl">SMG</button>
+                <button data-tab="rifle" class="shop-tab px-4 py-2 rounded-xl">رایفل</button>
+                <button data-tab="sniper" class="shop-tab px-4 py-2 rounded-xl">اسنایپ</button>
+                <button data-tab="equip" class="shop-tab px-4 py-2 rounded-xl">تجهیزات و تیر</button>
+            </div>
+            <div id="shop-content" class="p-6 overflow-y-auto flex-1"></div>
+        </div>
+    </div>
+
+    <!-- ==================== SETTINGS MODAL ==================== -->
+    <div id="settings-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+        <div class="glass-panel rounded-2xl max-w-3xl w-full max-h-[88vh] flex flex-col overflow-hidden anim-fade border border-cyan-500/35">
+            <div class="flex items-center justify-between px-6 py-4 border-b border-white/10">
+                <h2 class="text-2xl font-black text-white">تنظیمات</h2>
+                <button id="btn-close-settings" class="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-sm transition">ذخیره و بستن</button>
+            </div>
+            <div class="flex flex-wrap gap-2 px-6 py-3 bg-slate-950/50 border-b border-white/10 text-sm font-bold">
+                <button data-stab="graphics" class="set-tab px-4 py-2 rounded-xl">گرافیک</button>
+                <button data-stab="controls" class="set-tab px-4 py-2 rounded-xl">کنترل‌ها</button>
+                <button data-stab="audio" class="set-tab px-4 py-2 rounded-xl">صدا</button>
+                <button data-stab="crosshair" class="set-tab px-4 py-2 rounded-xl">نشانه‌گیر</button>
+            </div>
+            <div class="p-6 overflow-y-auto flex-1 space-y-5">
+                <!-- Graphics -->
+                <div id="stab-graphics" class="space-y-4">
+                    <div>
+                        <label class="block text-xs font-bold text-slate-400 mb-2">پریست گرافیک</label>
+                        <div class="grid grid-cols-4 gap-2">
+                            <button data-gfx="low" class="gfx-btn py-2 rounded-xl font-bold text-xs border">پایین</button>
+                            <button data-gfx="medium" class="gfx-btn py-2 rounded-xl font-bold text-xs border">متوسط</button>
+                            <button data-gfx="high" class="gfx-btn py-2 rounded-xl font-bold text-xs border">بالا</button>
+                            <button data-gfx="ultra" class="gfx-btn py-2 rounded-xl font-bold text-xs border">اولترا</button>
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                            <div class="flex justify-between text-xs font-bold mb-1"><span>مقیاس رزولوشن</span><span id="val-res" class="text-amber-400 ltr">1.00</span></div>
+                            <input id="set-res" type="range" min="0.5" max="1.0" step="0.05" value="1.0" class="w-full">
+                        </div>
+                        <div>
+                            <div class="flex justify-between text-xs font-bold mb-1"><span>روشنایی (Exposure)</span><span id="val-bright" class="text-amber-400 ltr">1.05</span></div>
+                            <input id="set-bright" type="range" min="0.6" max="1.6" step="0.05" value="1.05" class="w-full">
+                        </div>
+                        <div>
+                            <div class="flex justify-between text-xs font-bold mb-1"><span>زاویه دید (FOV)</span><span id="val-fov" class="text-amber-400 ltr">82°</span></div>
+                            <input id="set-fov" type="range" min="65" max="110" value="82" class="w-full">
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 md:grid-cols-3 gap-3 pt-2 text-xs font-bold">
+                        <label class="flex items-center gap-2 cursor-pointer"><input id="set-shadows" type="checkbox" class="accent-amber-500"> سایه‌ها</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input id="set-bloom" type="checkbox" class="accent-amber-500"> افکت Bloom</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input id="set-particles" type="checkbox" class="accent-amber-500"> ذرات و غبار</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input id="set-dmgnums" type="checkbox" class="accent-amber-500"> اعداد دمیج شناور</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input id="set-fps" type="checkbox" class="accent-amber-500"> نمایش FPS</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input id="set-adaptive" type="checkbox" class="accent-amber-500"> رزولوشن تطبیقی (60FPS پایدار)</label>
+                    </div>
+                </div>
+                <!-- Controls -->
+                <div id="stab-controls" class="hidden space-y-4">
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
+                        <div>
+                            <div class="flex justify-between text-xs font-bold mb-1"><span>حساسیت موس</span><span id="val-sens" class="text-amber-400 ltr">1.0</span></div>
+                            <input id="set-sens" type="range" min="0.2" max="3.0" step="0.1" value="1.0" class="w-full">
+                        </div>
+                        <div>
+                            <div class="flex justify-between text-xs font-bold mb-1"><span>حساسیت ADS</span><span id="val-adssens" class="text-amber-400 ltr">0.6</span></div>
+                            <input id="set-adssens" type="range" min="0.2" max="1.5" step="0.05" value="0.6" class="w-full">
+                        </div>
+                        <label class="flex items-center gap-2 text-xs font-bold cursor-pointer mt-3"><input id="set-invert" type="checkbox" class="accent-amber-500"> معکوس محور Y</label>
+                    </div>
+                    <div class="flex justify-between items-center pt-2 border-t border-white/10">
+                        <span class="text-xs text-slate-400">روی دکمه کلیک کنید و کلید جدید را بزنید:</span>
+                        <button id="btn-reset-keys" class="px-3 py-1 rounded-lg bg-red-900/40 text-red-200 text-xs font-bold">بازگشت به پیش‌فرض</button>
+                    </div>
+                    <div id="keybinds-list" class="grid grid-cols-1 md:grid-cols-2 gap-2"></div>
+                </div>
+                <!-- Audio -->
+                <div id="stab-audio" class="hidden space-y-4">
+                    <div>
+                        <div class="flex justify-between text-xs font-bold mb-1"><span>صدای کلی (Master)</span><span id="val-master" class="text-amber-400 ltr">75%</span></div>
+                        <input id="set-master" type="range" min="0" max="100" value="75" class="w-full">
+                    </div>
+                    <div>
+                        <div class="flex justify-between text-xs font-bold mb-1"><span>افکت‌ها (SFX)</span><span id="val-sfx" class="text-amber-400 ltr">90%</span></div>
+                        <input id="set-sfx" type="range" min="0" max="100" value="90" class="w-full">
+                    </div>
+                    <div>
+                        <div class="flex justify-between text-xs font-bold mb-1"><span>صدای محیط (Ambient)</span><span id="val-amb" class="text-amber-400 ltr">35%</span></div>
+                        <input id="set-amb" type="range" min="0" max="100" value="35" class="w-full">
+                    </div>
+                    <button id="btn-mute" class="px-4 py-2 rounded-xl bg-slate-800 text-sm font-bold">بی‌صدا کردن</button>
+                </div>
+                <!-- Crosshair -->
+                <div id="stab-crosshair" class="hidden grid grid-cols-1 md:grid-cols-2 gap-6 items-center">
+                    <div class="space-y-3">
+                        <div class="flex gap-2 items-center">
+                            <input id="set-ch-col" type="color" value="#00ff88" class="w-10 h-9 rounded bg-transparent border-0 cursor-pointer">
+                            <button data-chc="#00ff88" class="w-6 h-6 rounded-full bg-[#00ff88] border border-white/40"></button>
+                            <button data-chc="#06b6d4" class="w-6 h-6 rounded-full bg-[#06b6d4] border border-white/40"></button>
+                            <button data-chc="#f59e0b" class="w-6 h-6 rounded-full bg-[#f59e0b] border border-white/40"></button>
+                            <button data-chc="#ef4444" class="w-6 h-6 rounded-full bg-[#ef4444] border border-white/40"></button>
+                            <button data-chc="#ffffff" class="w-6 h-6 rounded-full bg-[#ffffff] border border-white/40"></button>
+                        </div>
+                        <div><div class="flex justify-between text-xs font-bold"><span>اندازه</span><span id="val-chs" class="ltr">8</span></div><input id="set-ch-size" type="range" min="2" max="18" value="8" class="w-full"></div>
+                        <div><div class="flex justify-between text-xs font-bold"><span>ضخامت</span><span id="val-cht" class="ltr">2</span></div><input id="set-ch-thick" type="range" min="1" max="5" value="2" class="w-full"></div>
+                        <div><div class="flex justify-between text-xs font-bold"><span>فاصله مرکزی</span><span id="val-chg" class="ltr">5</span></div><input id="set-ch-gap" type="range" min="0" max="14" value="5" class="w-full"></div>
+                        <div class="flex gap-4 text-xs font-bold pt-1">
+                            <label class="flex items-center gap-1.5"><input id="set-ch-dot" type="checkbox" checked class="accent-amber-500"> نقطه مرکزی</label>
+                            <label class="flex items-center gap-1.5"><input id="set-ch-dyn" type="checkbox" checked class="accent-amber-500"> باز شدن پویا</label>
+                        </div>
+                    </div>
+                    <div class="h-44 rounded-2xl bg-gradient-to-br from-amber-900/40 via-slate-800 to-sky-900/40 border border-white/15 relative flex items-center justify-center">
+                        <div id="ch-preview" class="relative"></div>
+                        <span class="absolute bottom-2 text-[10px] text-slate-400">پیش‌نمایش زنده</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== PAUSE / SCOREBOARD / END / EXIT ==================== -->
+    <div id="pause-menu" class="hidden fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+        <div class="glass-panel rounded-2xl w-80 p-6 text-center space-y-3 anim-fade">
+            <h2 class="text-2xl font-black text-white mb-4">توقف بازی</h2>
+            <button id="btn-pause-resume" class="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black">ادامه بازی</button>
+            <button id="btn-pause-settings" class="w-full py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold">تنظیمات</button>
+            <button id="btn-pause-main" class="w-full py-3 rounded-xl bg-red-900/50 hover:bg-red-800/70 text-red-200 font-bold">منوی اصلی</button>
+        </div>
+    </div>
+
+    <div id="scoreboard" class="hidden fixed inset-0 z-30 flex items-center justify-center pointer-events-none p-4">
+        <div class="glass-panel rounded-2xl max-w-2xl w-full p-5 border border-white/15">
+            <h3 class="text-lg font-black text-amber-400 mb-3 text-center">جدول امتیازات</h3>
+            <div id="scoreboard-body" class="text-sm"></div>
+        </div>
+    </div>
+
+    <div id="end-modal" class="hidden fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+        <div class="glass-panel rounded-2xl max-w-md w-full p-8 text-center anim-fade border border-amber-500/40">
+            <h2 id="end-title" class="text-3xl font-black text-amber-400 mb-2">پایان بازی</h2>
+            <p id="end-subtitle" class="text-slate-300 text-sm mb-6"></p>
+            <div id="end-stats" class="bg-slate-900/80 rounded-xl p-4 mb-6 space-y-2 text-sm"></div>
+            <div class="flex flex-col gap-3">
+                <button id="btn-end-primary" class="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black">شروع مجدد</button>
+                <button id="btn-end-main" class="w-full py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold">منوی اصلی</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="exit-confirm-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+        <div class="glass-panel rounded-2xl max-w-sm w-full p-6 text-center anim-fade border border-red-500/35">
+            <h3 class="text-xl font-black text-white mb-2">خروج از بازی</h3>
+            <p class="text-slate-300 text-sm mb-6">آیا مطمئن هستید که می‌خواهید از بازی خارج شوید؟</p>
+            <div class="flex gap-3">
+                <button id="btn-exit-yes" class="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold">بله، خروج</button>
+                <button id="btn-exit-no" class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold">انصراف</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="goodbye-screen" class="hidden fixed inset-0 z-50 flex flex-col items-center justify-center p-6 bg-slate-950 text-center">
+        <div class="text-5xl mb-4">🎖️</div>
+        <h2 class="text-3xl font-black text-amber-400 mb-2">عملیات پایان یافت</h2>
+        <p class="text-slate-400 text-sm max-w-md mb-8">از بازی در STRIKE ZONE: PROTOCOL — ULTRA EDITION سپاسگزاریم. تا ماموریت بعدی موفق باشید!</p>
+        <button id="btn-return-game" class="px-8 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black">بازگشت به بازی</button>
+    </div>
+
+    <!-- ==================== MAIN ENGINE ==================== -->
+    <script type="module" src="/src/main.js"></script>
+</body>
+</html>
