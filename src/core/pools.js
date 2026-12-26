@@ -170,6 +170,44 @@ export const Pools = {
         this._ready = true;
     },
 
+    /**
+     * One throwaway render that uploads every pooled geometry / shader variant.
+     * Without it the first tracer, casing and bullet-hole of a match pay the
+     * full shader-compile + buffer-upload cost in the middle of a firefight.
+     */
+    warmup(renderer) {
+        if (this._warmed || !this._ready || !renderer || !this.scene) return;
+        this._warmed = true;
+        try {
+            const sc = new THREE.Scene();
+            const cam = new THREE.PerspectiveCamera(55, 1, 0.1, 50);
+            cam.position.set(0, 0, 0);
+            let i = 0;
+            const place = (obj) => {
+                obj.position.set((i % 3) * 0.4 - 0.4, 0, -2 - (i % 4) * 0.3);
+                i++;
+                sc.add(obj);
+            };
+            const t = this._tracers[0];
+            if (t) {
+                const line = new THREE.Line(t.line.geometry, t.mat);
+                line.geometry.attributes.position.needsUpdate = true;
+                place(line);
+            }
+            const c = this._casings[0];
+            if (c) place(new THREE.Mesh(c.mesh.geometry, c.mesh.material));
+            const d = this._decals[0];
+            if (d) place(new THREE.Mesh(d.mesh.geometry, d.mat));
+            if (this._particleGeo && this._particles[0]) place(new THREE.Mesh(this._particleGeo, this._particles[0].mesh.material));
+            const sh = this._shock[0];
+            if (sh) place(new THREE.Mesh(sh.mesh.geometry, sh.mat));
+            const sm = this._smoke[0];
+            if (sm) place(new THREE.Sprite(sm.mat));
+            renderer.render(sc, cam);
+            sc.clear();
+        } catch (e) { /* warmup is best-effort */ }
+    },
+
     _particleMatFor(hex) {
         const key = hex >>> 0;
         let mat = this._particleMats.get(key);

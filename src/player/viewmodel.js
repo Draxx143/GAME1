@@ -15,13 +15,17 @@
 
 import * as THREE from 'three';
 import { MATS } from '../world/materials.js';
+import { beveledBox } from '../world/geo.js';
 
 /* parse/track helper — every geometry created here is disposed on rebuild */
 const ownedGeo = [];
 function track(geo) { ownedGeo.push(geo); return geo; }
 
 function box(g, w, h, d, x, y, z, mat, rx = 0, ry = 0, rz = 0) {
-    const m = new THREE.Mesh(track(new THREE.BoxGeometry(w, h, d)), mat);
+    // small chamfer on every receiver part: catches the rim light like a real
+    // machined surface instead of reading as a flat cardboard box
+    const r = Math.min(0.006, Math.min(w, h, d) * 0.22);
+    const m = new THREE.Mesh(track(beveledBox(w, h, d, r, 1)), mat);
     m.position.set(x, y, z);
     m.rotation.set(rx, ry, rz);
     g.add(m);

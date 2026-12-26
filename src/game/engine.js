@@ -15,6 +15,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { createGradePass, applyGradePreset, updateGrade } from '../render/grade.js';
 
 import {
@@ -42,7 +43,7 @@ import { $, clamp, setText, copyToClipboard } from '../core/utils.js';
 /* ================================================================== */
 /* Module state                                                       */
 /* ================================================================== */
-let renderer, scene, camera, composer, bloomPass, gradePass, dirLight, hemiLight, rimLight, skyMat, muzzleLight;
+let renderer, scene, camera, composer, bloomPass, gtaoPass, gradePass, dirLight, hemiLight, rimLight, skyMat, muzzleLight;
 let muzzleLightTimer = 0;
 let useComposer = true;
 let canvasEl;
@@ -234,6 +235,23 @@ function initThree() {
     try {
         composer = new EffectComposer(renderer);
         composer.addPass(new RenderPass(scene, camera));
+        // Ambient occlusion is what makes contact points read as real; keep it
+        // optional and fail soft so weak GPUs / headless runs still start.
+        if (settings.ssao !== false) {
+            try {
+                const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+                gtaoPass = new GTAOPass(scene, camera, size.x, size.y);
+                gtaoPass.output = GTAOPass.OUTPUT.Default;
+                gtaoPass.blendIntensity = 0.85;
+                gtaoPass.updateGtaoMaterial({
+                    radius: 0.62, distanceExponent: 1.1, thickness: 1.0,
+                    scale: 1.0, samples: 12, distanceFallOff: 1.0, screenSpaceRadius: false
+                });
+                composer.addPass(gtaoPass);
+            } catch (e) {
+                gtaoPass = null;
+            }
+        }
         bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.4, 0.88);
         composer.addPass(bloomPass);
         composer.addPass(new OutputPass());
@@ -289,6 +307,7 @@ function initThree() {
         domLayer: $('damage-numbers')
     });
     Pools.collide = (pos, vel, radius, restitution) => World.resolveSphere(pos, vel, radius, restitution);
+    Pools.warmup(renderer);
 
     window.addEventListener('resize', onResize, { passive: true });
 }
@@ -308,6 +327,7 @@ function onResize() {
     renderer.setSize(window.innerWidth, window.innerHeight);
     if (composer) composer.setSize(window.innerWidth, window.innerHeight);
     if (bloomPass) bloomPass.setSize(window.innerWidth, window.innerHeight);
+    if (gtaoPass) gtaoPass.setSize(window.innerWidth, window.innerHeight);
     VM.syncCamera(camera.fov, camera.aspect);
 }
 
@@ -1240,6 +1260,9 @@ function renderKeybinds() {
     }
 }
 
+let aoDegraded = false;
+let aoLowSamples = 0;
+
 function applyAdaptiveResolution(dt) {
     if (!settings.adaptiveRes || !renderer) return;
     fpsAccum += dt;
@@ -1248,6 +1271,16 @@ function applyAdaptiveResolution(dt) {
     const fps = fpsFrames / fpsAccum;
     fpsAccum = 0;
     fpsFrames = 0;
+    // AO is the most expensive post effect: drop it before resolution
+    if (gtaoPass && settings.ssao !== false) {
+        if (fps < 42) {
+            aoLowSamples++;
+            if (aoLowSamples >= 2 && !aoDegraded) { aoDegraded = true; aoLowSamples = 0; }
+        } else {
+            aoLowSamples = 0;
+            if (aoDegraded && fps > 57) aoDegraded = false;
+        }
+    }
     if (fps < 52 && adaptiveScale > 0.62) {
         adaptiveScale = Math.max(0.62, adaptiveScale - 0.06);
         applyPixelRatio();
@@ -1402,6 +1435,7 @@ function renderFrame() {
 
     if (usePost) {
         if (bloomPass) bloomPass.enabled = useBloom;
+        if (gtaoPass) gtaoPass.enabled = gfxHigh && settings.ssao !== false && !aoDegraded;
         if (gradePass) {
             const hpFactor = player.alive ? Math.max(0, 1 - player.hp / 42) : 0.9;
             const damage = Math.min(1, hpFactor * 0.75 + (player.hurtPulse || 0) * 0.55);

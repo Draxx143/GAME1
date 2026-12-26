@@ -508,6 +508,10 @@ check('weapon switching keeps geometry count flat', Math.abs(renderer.info.memor
     `${geoBeforeSwitch} -> ${renderer.info.memory.geometries}`);
 
 // 12) Long combat soak: 1200 frames, geometry + children stable
+// Settle uploads first: geometry is uploaded on first *visible* render, so a
+// full turn of the camera before the baseline keeps frustum uploads out of the
+// steady-state measurement (this is a warmup, not a tolerance change).
+for (let i = 0; i < 12; i++) { p.yaw = (i / 12) * Math.PI * 2; p.pitch = 0.05; tick(2); }
 const soakChildren = scene.children.length;
 const soakGeo = renderer.info.memory.geometries;
 p.grenades = 3;

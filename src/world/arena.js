@@ -14,6 +14,10 @@
 
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import {
+    beveledBox, roughen, rockGeometry, ruinedWall, duneGeometry,
+    barrelGeometry, sandbagGeometry, plankGeometry, mulberry32
+} from './geo.js';
 import { disposeObject3D } from '../core/utils.js';
 
 function MATS_RUBBER_FALLBACK(MATS) {
@@ -99,8 +103,25 @@ export const World = {
         return mesh;
     },
 
+    /**
+     * Chamfered + noise-displaced geometry for structural boxes.
+     * Straight 90-degree box edges are the biggest "toy render" tell, so every
+     * wall / floor / block in the map goes through here.
+     */
+    _structuralGeo(w, h, d, surface, seedBase) {
+        const smallest = Math.min(w, h, d);
+        const radius = Math.max(0.02, Math.min(0.07, smallest * 0.16));
+        const base = beveledBox(w, h, d, radius, 2);
+        const seed = Math.floor(Math.abs(seedBase) * 13.7) % 9973 + 1;
+        if (surface === 'stone') return roughen(base, Math.min(0.035, smallest * 0.05), 1.15, seed);
+        if (surface === 'concrete') return roughen(base, Math.min(0.022, smallest * 0.03), 1.7, seed);
+        if (surface === 'wood') return roughen(base, Math.min(0.012, smallest * 0.02), 3.1, seed);
+        if (surface === 'metal') return roughen(base, 0.006, 4.0, seed);
+        return base;
+    },
+
     addBox(x, y, z, w, h, d, mat, surface = 'stone', collide = true) {
-        const geo = new THREE.BoxGeometry(w, h, d);
+        const geo = this._structuralGeo(w, h, d, surface, x * 3.1 + z * 1.7);
         const mesh = new THREE.Mesh(geo, mat);
         mesh.position.set(x, y + h / 2, z);
         this._registerMesh(mesh, surface);
@@ -112,13 +133,26 @@ export const World = {
 
     /** Rotated box prop: visual mesh + OBB collider. */
     addRotatedBox(x, y, z, w, h, d, rotY, mat, surface = 'wood', collide = true) {
-        const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+        const mesh = new THREE.Mesh(this._structuralGeo(w, h, d, surface, x + z * 2.3), mat);
         mesh.position.set(x, y + h / 2, z);
         mesh.rotation.y = rotY;
         this._registerMesh(mesh, surface);
         this.scene.add(mesh);
         this._owned.push(mesh);
         if (collide) this.obbs.push(makeOBB(x, z, w / 2, d / 2, y, y + h, rotY));
+        return mesh;
+    },
+
+    /** Broken-topped wall: jagged silhouette instead of a clean rectangle. */
+    addRuin(x, z, w, h, d, rotY, mat, surface = 'stone') {
+        const geo = ruinedWall(w, h, d, Math.floor((x * 3 + z * 7) % 97) + 3);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(x, 0, z);
+        mesh.rotation.y = rotY;
+        this._registerMesh(mesh, surface);
+        this.scene.add(mesh);
+        this._owned.push(mesh);
+        this.obbs.push(makeOBB(x, z, w / 2, d / 2, 0, h * 0.96, rotY));
         return mesh;
     },
 
@@ -142,7 +176,7 @@ export const World = {
         const g = new THREE.Group();
         g.position.set(x, 0, z);
         g.rotation.y = rotY;
-        const body = new THREE.Mesh(new THREE.BoxGeometry(2.8, 2.7, 6.4), mat);
+        const body = new THREE.Mesh(beveledBox(2.8, 2.7, 6.4, 0.045, 2), mat);
         body.position.y = 1.35;
         this._registerMesh(body, 'metal');
         g.add(body);
@@ -155,7 +189,7 @@ export const World = {
         const g = new THREE.Group();
         g.position.set(x, 0, z);
         g.rotation.y = rotY;
-        const bagGeo = new THREE.SphereGeometry(0.42, 8, 6);
+        const bagGeo = sandbagGeometry(0.42, 3);
         for (let row = 0; row < 2; row++) {
             for (let i = -2; i <= 2; i++) {
                 const b = new THREE.Mesh(bagGeo, this.MATS.sandbag);
@@ -204,20 +238,222 @@ export const World = {
     /* Map construction                                              */
     /* ------------------------------------------------------------- */
     _buildGround() {
-        const ground = new THREE.Mesh(new THREE.PlaneGeometry(92, 92), this.MATS.ground);
-        ground.rotation.x = -Math.PI / 2;
+        // --- 1. far desert shell: real dunes, no seam at the horizon -----
+        const shellGeo = duneGeometry(200, 72, 3.4, 21);
+        const shell = new THREE.Mesh(shellGeo, this.MATS.sand);
+        shell.position.y = -0.06;
+        shell.receiveShadow = true;
+        shell.castShadow = false;
+        this.scene.add(shell);
+        this._owned.push(shell);
+
+        // --- 2. play surface: subdivided, gently uneven, vertex-tinted ---
+        const geo = new THREE.PlaneGeometry(94, 94, 72, 72);
+        geo.rotateX(-Math.PI / 2);
+        const pos = geo.attributes.position;
+        const colors = new Float32Array(pos.count * 3);
+        const rand = mulberry32(99);
+        for (let i = 0; i < pos.count; i++) {
+            const x = pos.getX(i);
+            const z = pos.getZ(i);
+            // mirror-flat floors read as cheap; a couple of centimetres of
+            // relief plus large-scale tint variation fixes that without
+            // touching the collision plane.
+            const ripple = Math.sin(x * 0.42 + Math.cos(z * 0.31) * 2.1) * 0.011 +
+                Math.sin(z * 0.57 + x * 0.13) * 0.009;
+            pos.setY(i, ripple);
+            // central concrete apron -> sanded edges
+            const d = Math.max(Math.abs(x), Math.abs(z));
+            const concrete = 1 - Math.min(1, Math.max(0, (d - 12) / 16));
+            const tint = 0.82 + concrete * 0.14 + (rand() - 0.5) * 0.06;
+            colors[i * 3] = tint * (0.98 + concrete * 0.02);
+            colors[i * 3 + 1] = tint * (0.97 + concrete * 0.03);
+            colors[i * 3 + 2] = tint * (0.95 + concrete * 0.06);
+        }
+        geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        geo.computeVertexNormals();
+
+        const mat = this.MATS.ground.clone();
+        mat.vertexColors = true;
+        mat.needsUpdate = true;
+        this._groundMat = mat;
+        const ground = new THREE.Mesh(geo, mat);
+        ground.position.y = 0.0;
         ground.receiveShadow = true;
         this._registerMesh(ground, 'sand');
         ground.castShadow = false;
         this.scene.add(ground);
         this._owned.push(ground);
+
+        // --- 3. sand drifts piled against the perimeter walls -----------
+        const driftGeo = roughen(new THREE.SphereGeometry(1, 12, 8), 0.12, 1.1, 5);
+        const drifts = [];
+        const driftSpots = [
+            [-40, -30, 5.5, 1.1], [-40, -10, 4.2, 0.9], [-40, 12, 6.0, 1.2], [-40, 32, 4.6, 1.0],
+            [40, -34, 5.0, 1.0], [40, -12, 4.4, 0.85], [40, 10, 5.8, 1.15], [40, 30, 4.8, 1.0],
+            [-24, -40, 6.2, 1.25], [4, -40, 5.4, 1.05], [28, -40, 5.0, 1.0],
+            [-28, 40, 5.6, 1.1], [0, 40, 6.4, 1.3], [26, 40, 4.8, 0.95]
+        ];
+        for (const [x, z, sx, sy] of driftSpots) {
+            drifts.push({ x, y: -0.25 * sy, z, ry: Math.random() * Math.PI, sx, sy: sy * 0.55, sz: sx * 0.7 });
+        }
+        this._instanced(driftGeo, this.MATS.sand, drifts, 'sand', false);
+
+        // --- 4. dry grass + shrubs at the edges -------------------------
+        this._buildVegetation();
+
+        // --- 5. puddles / oil pools that catch the sky -------------------
+        const puddles = [[-13.5, 15.2, 1.9], [16.2, -16.4, 1.5], [-27, 4.5, 1.3], [9.5, 24.5, 1.1]];
+        for (const [x, z, r] of puddles) {
+            const puddle = new THREE.Mesh(new THREE.CircleGeometry(r, 20), this.MATS.puddle);
+            puddle.rotation.x = -Math.PI / 2;
+            puddle.position.set(x, 0.018, z);
+            puddle.renderOrder = 1;
+            this.scene.add(puddle);
+            this._owned.push(puddle);
+        }
+    },
+
+    /** Dry grass tufts (instanced billboards) + low desert shrubs. */
+    _buildVegetation() {
+        const tuftGeo = mergeGeometries([
+            new THREE.PlaneGeometry(0.85, 0.7).translate(0, 0.35, 0).toNonIndexed(),
+            new THREE.PlaneGeometry(0.85, 0.7).rotateY(Math.PI / 2).translate(0, 0.35, 0).toNonIndexed(),
+            new THREE.PlaneGeometry(0.85, 0.7).rotateY(Math.PI / 4).translate(0, 0.35, 0).toNonIndexed()
+        ], false);
+        const rand = mulberry32(17);
+        const tufts = [];
+        for (let i = 0; i < 220; i++) {
+            const a = rand() * Math.PI * 2;
+            const r = 20 + rand() * 21;
+            tufts.push({
+                x: Math.cos(a) * r, y: 0, z: Math.sin(a) * r,
+                ry: rand() * Math.PI, sx: 0.7 + rand() * 0.9, sy: 0.6 + rand() * 0.9, sz: 0.7 + rand() * 0.9
+            });
+        }
+        // a few clumps inside the yard so it is not only at the edges
+        for (let i = 0; i < 26; i++) {
+            tufts.push({
+                x: (rand() - 0.5) * 60, y: 0, z: (rand() - 0.5) * 60,
+                ry: rand() * Math.PI, sx: 0.6 + rand() * 0.5, sy: 0.5 + rand() * 0.5, sz: 0.6 + rand() * 0.5
+            });
+        }
+        this._instanced(tuftGeo, this.MATS.dryGrass, tufts, 'sand', false);
+
+        const shrubGeo = rockGeometry(0.55, 1, 23);
+        const shrubs = [];
+        for (let i = 0; i < 34; i++) {
+            const a = rand() * Math.PI * 2;
+            const r = 24 + rand() * 17;
+            shrubs.push({
+                x: Math.cos(a) * r, y: 0.12, z: Math.sin(a) * r,
+                ry: rand() * Math.PI,
+                sx: 0.6 + rand() * 0.8, sy: 0.4 + rand() * 0.5, sz: 0.6 + rand() * 0.8
+            });
+        }
+        this._instanced(shrubGeo, this.MATS.shrub, shrubs, 'sand', false);
     },
 
     _buildPerimeter() {
-        this.addBox(0, 0, -44, 90, 9, 2, this.MATS.wall, 'stone');
-        this.addBox(0, 0, 44, 90, 9, 2, this.MATS.wall, 'stone');
-        this.addBox(-44, 0, 0, 2, 9, 90, this.MATS.wall, 'stone');
-        this.addBox(44, 0, 0, 2, 9, 90, this.MATS.wall, 'stone');
+        // Each wall is one merged mesh built from dozens of uneven panels,
+        // pilasters and a coping course — a 90 m long perfect rectangle is the
+        // fastest way to make a map look like placeholder geometry.
+        const walls = [
+            { axis: 'x', line: -44, x: 0, z: -44, ry: 0 },
+            { axis: 'x', line: 44, x: 0, z: 44, ry: Math.PI },
+            { axis: 'z', line: -44, x: -44, z: 0, ry: Math.PI / 2 },
+            { axis: 'z', line: 44, x: 44, z: 0, ry: -Math.PI / 2 }
+        ];
+        const rand = mulberry32(303);
+        for (const wall of walls) {
+            const parts = [];
+            const plaster = [];
+            const len = 90;
+            const seg = 7.5;
+            const n = Math.round(len / seg);
+            let cursor = -len / 2;
+            for (let i = 0; i < n; i++) {
+                const w = len / n;
+                const h = 7.6 + rand() * 1.9;
+                const depth = 1.9 + rand() * 0.5;
+                const x = cursor + w / 2;
+                // rotate into the wall's local frame
+                const px = wall.axis === 'x' ? x : 0;
+                const pz = wall.axis === 'x' ? 0 : x;
+                parts.push({ w: wall.axis === 'x' ? w + 0.06 : depth, h, d: wall.axis === 'x' ? depth : w + 0.06, x: px, y: h / 2, z: pz });
+                // pilaster every other segment
+                if (i % 2 === 0) {
+                    parts.push({
+                        w: wall.axis === 'x' ? 0.55 : depth + 0.35,
+                        h: h + 0.25,
+                        d: wall.axis === 'x' ? depth + 0.35 : 0.55,
+                        x: px, y: (h + 0.25) / 2, z: pz
+                    });
+                }
+                // coping course + occasional broken notch
+                parts.push({
+                    w: wall.axis === 'x' ? w + 0.1 : depth + 0.2,
+                    h: 0.32,
+                    d: wall.axis === 'x' ? depth + 0.2 : w + 0.1,
+                    x: px, y: h + 0.14, z: pz
+                });
+                if (rand() < 0.3) {
+                    parts.push({
+                        w: wall.axis === 'x' ? 0.9 + rand() : depth + 0.1,
+                        h: 0.5 + rand() * 0.6,
+                        d: wall.axis === 'x' ? depth + 0.1 : 0.9 + rand(),
+                        x: px + (wall.axis === 'x' ? 0 : 0.4),
+                        y: h + 0.3, z: pz + (wall.axis === 'x' ? 0.4 : 0)
+                    });
+                }
+                // exposed plaster / brick patches
+                if (rand() < 0.45) {
+                    plaster.push({
+                        w: wall.axis === 'x' ? w * 0.55 : 0.06,
+                        h: 1.2 + rand() * 1.8,
+                        d: wall.axis === 'x' ? 0.06 : w * 0.55,
+                        x: px + (wall.axis === 'x' ? (rand() - 0.5) * w * 0.3 : depth / 2 + 0.02),
+                        y: 0.9 + rand() * 2.2,
+                        z: pz + (wall.axis === 'x' ? depth / 2 + 0.02 : (rand() - 0.5) * w * 0.3)
+                    });
+                }
+                cursor += w;
+            }
+            const wallMesh = this._staticParts(parts, this.MATS.wall, 'stone');
+            wallMesh.position.set(wall.x, 0, wall.z);
+            wallMesh.rotation.y = wall.ry;
+            const patchMesh = this._staticParts(plaster, this.MATS.plaster, 'stone');
+            patchMesh.position.set(wall.x, 0, wall.z);
+            patchMesh.rotation.y = wall.ry;
+
+            // gameplay collider stays a single clean slab
+            if (wall.axis === 'x') {
+                this.colliders.push(makeAABB(0, wall.line, 45, 1.15, 0, 9.4));
+            } else {
+                this.colliders.push(makeAABB(wall.line, 0, 1.15, 45, 0, 9.4));
+            }
+        }
+
+        // weathered stencils on the perimeter wall
+        this._buildWallStencils();
+    },
+
+    /** Faded unit stencils / warning paint breaking up the wall run. */
+    _buildWallStencils() {
+        const tex = this._signTexture(['منطقه نظامی', 'MILITARY ZONE'], '#e2e8f0');
+        const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.9, metalness: 0.05, transparent: true, opacity: 0.85 });
+        const spots = [
+            { x: -14, z: -42.9, ry: 0 }, { x: 16, z: -42.9, ry: 0 },
+            { x: -42.9, z: -18, ry: Math.PI / 2 }, { x: 42.9, z: 20, ry: -Math.PI / 2 },
+            { x: 2, z: 42.9, ry: Math.PI }
+        ];
+        for (const sp of spots) {
+            const m = new THREE.Mesh(new THREE.PlaneGeometry(5.2, 2.6), mat);
+            m.position.set(sp.x, 2.6, sp.z);
+            m.rotation.y = sp.ry;
+            this.scene.add(m);
+            this._owned.push(m);
+        }
     },
 
     _buildArchway() {
@@ -225,7 +461,97 @@ export const World = {
         this.addBox(8.5, 0, 0, 6.5, 6.2, 3, this.MATS.wall, 'stone');
         this.addBox(0, 4.8, 0, 23.5, 1.5, 3.2, this.MATS.wall, 'stone');
         this.addBox(0, 6.3, 0, 24.5, 0.4, 3.6, this.MATS.concrete, 'concrete', false);
+
+        // --- checkpoint dressing: booth, barrier arm, lamps, signage ----
+        const booth = this.addBox(14.2, 0, 2.2, 3.0, 2.9, 3.0, this.MATS.plaster, 'stone');
+        this._staticParts([
+            { w: 3.5, h: 0.22, d: 3.5, x: 0, y: 3.0, z: 0 },
+            { w: 3.2, h: 0.5, d: 3.2, x: 0, y: 3.35, z: 0 }
+        ], this.MATS.concrete, 'concrete').position.set(14.2, 0, 2.2);
+        // window opening (dark glass + frame)
+        const glass = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 0.85), new THREE.MeshStandardMaterial({
+            color: 0x0c1a22, metalness: 0.9, roughness: 0.12, envMapIntensity: 1.8
+        }));
+        glass.position.set(12.68, 1.75, 2.2);
+        glass.rotation.y = -Math.PI / 2;
+        this.scene.add(glass);
+        this._owned.push(glass);
+        this._staticParts([
+            { w: 0.06, h: 0.1, d: 1.4, x: 12.66, y: 2.26, z: 2.2 },
+            { w: 0.06, h: 0.1, d: 1.4, x: 12.66, y: 1.24, z: 2.2 },
+            { w: 0.06, h: 1.1, d: 0.08, x: 12.66, y: 1.75, z: 1.52 },
+            { w: 0.06, h: 1.1, d: 0.08, x: 12.66, y: 1.75, z: 2.88 }
+        ], this.MATS.gunmetal, 'metal');
+        // doorway + step
+        this._staticParts([
+            { w: 0.12, h: 2.1, d: 1.0, x: 15.72, y: 1.05, z: 2.2 },
+            { w: 3.2, h: 0.14, d: 3.2, x: 0, y: 0.02, z: 0 }
+        ], this.MATS.concrete, 'concrete').position.set(0, 0, 0);
+
+        // raised barrier arm (striped) beside the booth
+        const arm = new THREE.Group();
+        arm.position.set(11.9, 1.35, 3.9);
+        arm.rotation.z = -1.15;
+        const stripeTex = this._barrierTexture();
+        const armMesh = new THREE.Mesh(new THREE.BoxGeometry(6.4, 0.18, 0.18), new THREE.MeshStandardMaterial({
+            map: stripeTex, roughness: 0.6, metalness: 0.2
+        }));
+        armMesh.position.x = 3.2;
+        arm.add(armMesh);
+        this.scene.add(arm);
+        this._owned.push(arm);
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.2, 1.35, 10), this.MATS.paintedMetal);
+        post.position.set(11.9, 0.67, 3.9);
+        this.scene.add(post);
+        this._owned.push(post);
+
+        // hanging work lamp under the lintel
+        const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.7, 5), this.MATS.cable);
+        cord.position.set(-2, 4.5, 0.6);
+        this.scene.add(cord);
+        this._owned.push(cord);
+        const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 8), this.MATS.lampWarm);
+        bulb.position.set(-2, 4.1, 0.6);
+        this.scene.add(bulb);
+        this._owned.push(bulb);
+        const bulbLight = new THREE.PointLight(0xffd08a, 6, 9, 2);
+        bulbLight.position.set(-2, 4.0, 0.6);
+        this.scene.add(bulbLight);
+        this._owned.push(bulbLight);
+
+        // signage over the passage
+        const signTex = this._signTexture(['پاسگاه مرزی', 'CHECKPOINT 09'], '#fca5a5');
+        const sign = new THREE.Mesh(new THREE.PlaneGeometry(4.6, 1.5), new THREE.MeshStandardMaterial({
+            map: signTex, roughness: 0.85, metalness: 0.05
+        }));
+        sign.position.set(0, 5.8, 1.62);
+        this.scene.add(sign);
+        this._owned.push(sign);
     },
+
+    _barrierTexture() {
+        if (this._barrierTex) return this._barrierTex;
+        this._barrierTex = this._detailCanvas(256, (ctx, s) => {
+            ctx.fillStyle = '#e5e7eb';
+            ctx.fillRect(0, 0, s, s);
+            ctx.fillStyle = '#b91c1c';
+            for (let i = -s; i < s * 2; i += 44) {
+                ctx.save();
+                ctx.translate(i, 0);
+                ctx.rotate(0.42);
+                ctx.fillRect(0, -40, 22, 200);
+                ctx.restore();
+            }
+            for (let i = 0; i < 120; i++) {
+                ctx.fillStyle = `rgba(30,25,20,${Math.random() * 0.16})`;
+                ctx.fillRect(Math.random() * s, Math.random() * s, 5, 4);
+            }
+        });
+        this._barrierTex.wrapS = this._barrierTex.wrapT = THREE.RepeatWrapping;
+        this._barrierTex.repeat.set(2, 1);
+        return this._barrierTex;
+    },
+
 
     _buildWalkways() {
         // Elevated sniper walkways + ramps (both sides, mirrored).
@@ -253,10 +579,17 @@ export const World = {
     },
 
     _buildCover() {
-        this.addBox(-11, 0, -27, 10, 3.8, 2, this.MATS.wall, 'stone');
-        this.addBox(11, 0, -27, 10, 3.8, 2, this.MATS.wall, 'stone');
-        this.addBox(-11, 0, 27, 10, 3.8, 2, this.MATS.wall, 'stone');
-        this.addBox(11, 0, 27, 10, 3.8, 2, this.MATS.wall, 'stone');
+        this.addRuin(-11, -27, 10, 3.8, 1.9, 0, this.MATS.wall, 'stone');
+        this.addRuin(11, -27, 10, 3.6, 1.9, 0, this.MATS.wall, 'stone');
+        this.addRuin(-11, 27, 10, 3.7, 1.9, 0, this.MATS.wall, 'stone');
+        this.addRuin(11, 27, 10, 3.9, 1.9, 0, this.MATS.wall, 'stone');
+        // buttresses + rubble skirts so the walls do not float as clean slabs
+        for (const [x, z] of [[-15.4, -27], [15.4, -27], [-15.4, 27], [15.4, 27]]) {
+            this._staticParts([
+                { w: 0.7, h: 3.4, d: 2.3, x: 0, y: 1.7, z: 0 },
+                { w: 1.0, h: 0.5, d: 2.6, x: 0, y: 3.5, z: 0 }
+            ], this.MATS.wall, 'stone').position.set(x, 0, z);
+        }
         // Angled sandbag walls (OBB) instead of invisible axis-aligned boxes.
         this.addSandbags(0, -21, 0.18);
         this.addSandbags(0, 21, -0.18);
@@ -375,7 +708,7 @@ export const World = {
         group.position.set(x, y + h / 2, z);
         group.rotation.y = rotY;
 
-        const bodyGeo = new THREE.BoxGeometry(w, h, d);
+        const bodyGeo = beveledBox(w, h, d, 0.06, 2);
         const body = new THREE.Mesh(bodyGeo, this.MATS.crate);
         body.castShadow = true;
         body.receiveShadow = true;
@@ -674,7 +1007,7 @@ export const World = {
     },
 
     _buildRubble() {
-        const geo = new THREE.IcosahedronGeometry(0.22, 0);
+        const geo = rockGeometry(0.3, 1, 31);
         const count = 40;
         const inst = new THREE.InstancedMesh(geo, this.MATS.concrete, count);
         inst.castShadow = true;
@@ -761,9 +1094,11 @@ export const World = {
     spawnBarrels() {
         // Reuse geometry + materials; never rebuild per match.
         if (!this._barrelGeo) {
-            this._barrelGeo = new THREE.CylinderGeometry(0.42, 0.42, 1.25, 14);
-            this._stripeGeo = new THREE.CylinderGeometry(0.43, 0.43, 0.22, 14);
-            this._stripeMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
+            this._barrelGeo = barrelGeometry(0.42, 1.25, 3);
+            this._stripeGeo = new THREE.CylinderGeometry(0.434, 0.434, 0.22, 18, 1, true);
+            this._stripeMat = new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide });
+            this._lidGeo = new THREE.CylinderGeometry(0.38, 0.38, 0.04, 18);
+            this._lidMat = new THREE.MeshStandardMaterial({ color: 0x7f1d1d, metalness: 0.6, roughness: 0.5 });
         }
         for (const b of this.barrels) this.scene.remove(b.mesh);
         this.barrels.length = 0;
@@ -774,7 +1109,11 @@ export const World = {
             mesh.castShadow = true;
             mesh.receiveShadow = true;
             const stripe = new THREE.Mesh(this._stripeGeo, this._stripeMat);
+            stripe.position.y = 0.12;
             mesh.add(stripe);
+            const lid = new THREE.Mesh(this._lidGeo, this._lidMat);
+            lid.position.y = 0.62;
+            mesh.add(lid);
             const obj = { mesh, hp: 35, alive: true };
             mesh.userData.barrel = obj;
             mesh.userData.surface = 'metal';
@@ -968,6 +1307,229 @@ export const World = {
     /* ------------------------------------------------------------- */
     /* Detail pass: fortifications, verticality, fences, clutter      */
     /* ------------------------------------------------------------- */
+    /**
+     * Baked contact-occlusion skirts: a soft dark gradient where every wall
+     * meets the ground. This single trick does more for "grounded" realism than
+     * any extra prop, because ambient light never reaches those corners.
+     */
+    _buildContactAO() {
+        const tex = this._aoSkirtTexture();
+        const mat = new THREE.MeshBasicMaterial({
+            map: tex, transparent: true, depthWrite: false, opacity: 0.92,
+            blending: THREE.NormalBlending
+        });
+        mat.polygonOffset = true;
+        mat.polygonOffsetFactor = -1;
+
+        const strips = [];
+        const push = (x, z, len, depth, rotY) => {
+            const g = new THREE.PlaneGeometry(len, depth);
+            g.rotateX(-Math.PI / 2);      // lay flat, dark edge toward -z
+            g.rotateY(rotY);
+            g.translate(x, 0.016, z);
+            // scale UVs so the gradient always runs across the strip
+            const uv = g.attributes.uv;
+            for (let i = 0; i < uv.count; i++) uv.setX(i, uv.getX(i) * (len / 2));
+            strips.push(g);
+        };
+        // perimeter walls (dark edge sits at the wall, fading into the yard)
+        push(0, -42.6, 92, 2.6, 0);
+        push(0, 42.6, 92, 2.6, Math.PI);
+        push(-42.6, 0, 92, 2.6, -Math.PI / 2);
+        push(42.6, 0, 92, 2.6, Math.PI / 2);
+        // corner bunkers
+        for (const [x, z] of [[-33, -33], [33, -33], [-33, 33], [33, 33]]) {
+            const sx = Math.sign(x);
+            const sz = Math.sign(z);
+            push(x + sx * 4.1, z, 9.6, 1.8, sz > 0 ? 0 : Math.PI);
+            push(x, z + sz * 4.1, 9.6, 1.8, sx > 0 ? Math.PI / 2 : -Math.PI / 2);
+        }
+        // ruined cover walls
+        for (const [x, z] of [[-11, -27], [11, -27], [-11, 27], [11, 27]]) {
+            const sz = Math.sign(z);
+            push(x, z + sz * 1.55, 11.0, 1.5, sz > 0 ? 0 : Math.PI);
+            push(x, z - sz * 1.55, 11.0, 1.5, sz > 0 ? Math.PI : 0);
+        }
+        // archway pillars + booth
+        push(-8.5, 1.95, 7.6, 1.4, Math.PI);
+        push(8.5, 1.95, 7.6, 1.4, Math.PI);
+        push(-8.5, -1.95, 7.6, 1.4, 0);
+        push(8.5, -1.95, 7.6, 1.4, 0);
+
+        const merged = mergeGeometries(strips, false);
+        if (!merged) return;
+        const mesh = new THREE.Mesh(merged, mat);
+        mesh.renderOrder = 1;
+        mesh.frustumCulled = false;
+        this.scene.add(mesh);
+        this._owned.push(mesh);
+    },
+
+    _aoSkirtTexture() {
+        if (this._aoTex) return this._aoTex;
+        this._aoTex = this._detailCanvas(64, (ctx, s) => {
+            const grad = ctx.createLinearGradient(0, 0, 0, s);
+            grad.addColorStop(0, 'rgba(0,0,0,0)');
+            grad.addColorStop(0.62, 'rgba(0,0,0,0.30)');
+            grad.addColorStop(1, 'rgba(0,0,0,0.72)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, s, s);
+            // break the gradient with dirt speckle
+            for (let i = 0; i < 260; i++) {
+                ctx.fillStyle = `rgba(0,0,0,${Math.random() * 0.18})`;
+                ctx.fillRect(Math.random() * s, Math.random() * s, 2, 2);
+            }
+        });
+        this._aoTex.wrapS = THREE.RepeatWrapping;
+        this._aoTex.wrapT = THREE.ClampToEdgeWrapping;
+        return this._aoTex;
+    },
+
+    /**
+     * Set dressing: the things that make a yard feel lived-in instead of
+     * generated. Camo nets, tyre stacks, pallets, rubble, cables, dead trees.
+     */
+    _buildSetDressing() {
+        const rand = mulberry32(77);
+
+        // --- camo netting over two firing positions ---------------------
+        const netMat = new THREE.MeshStandardMaterial({
+            map: this._camoTexture('#6b6f42', '#4a4d2e', '#8a8d5a'),
+            roughness: 0.98, side: THREE.DoubleSide, transparent: false
+        });
+        const netSpots = [[-11, -27, 11, 5.2], [11, 27, 11, 5.2], [-20, 8, 8, 4.4]];
+        for (const [x, z, w, h] of netSpots) {
+            const g = duneGeometry(w, 16, 0.55, Math.floor(rand() * 1000), 0);
+            g.rotateX(-Math.PI / 2);
+            const net = new THREE.Mesh(g, netMat);
+            net.position.set(x, 3.1, z);
+            net.rotation.y = rand() * 0.4;
+            net.castShadow = true;
+            net.receiveShadow = true;
+            this.scene.add(net);
+            this._owned.push(net);
+            // support poles
+            const poles = [];
+            for (const sx of [-1, 1]) {
+                for (const sz of [-1, 1]) {
+                    poles.push({ cyl: { r: 0.05, h: 3.1, seg: 6 }, x: sx * (w / 2 - 0.4), y: 1.55, z: sz * (h / 2 - 0.4) });
+                }
+            }
+            const poleMesh = this._staticParts(poles, this.MATS.rebar, 'metal');
+            poleMesh.position.set(x, 0, z);
+        }
+
+        // --- tyre stacks (round silhouettes break the box language) -----
+        const tyreGeo = new THREE.TorusGeometry(0.42, 0.17, 8, 16);
+        tyreGeo.rotateX(Math.PI / 2);
+        const tyreMat = new THREE.MeshStandardMaterial({ color: 0x1b1d20, roughness: 0.92, metalness: 0.02 });
+        const tyres = [];
+        for (const [x, z, n] of [[-20.5, -14.5, 3], [19.6, 12.4, 2], [-6.4, 21.5, 3], [23.5, -22.5, 2]]) {
+            for (let i = 0; i < n; i++) {
+                tyres.push({ x, y: 0.17 + i * 0.31, z, ry: rand() * Math.PI, sx: 1, sy: 1, sz: 1 });
+            }
+        }
+        this._instanced(tyreGeo, tyreMat, tyres, 'sand', false);
+
+        // --- pallets & plank stacks ------------------------------------
+        const palletSpots = [[-17.5, -8.2, 0.4], [15.2, 19.5, -0.7], [-28.5, 21.5, 1.2]];
+        for (const [x, z, ry] of palletSpots) {
+            const group = new THREE.Group();
+            group.position.set(x, 0, z);
+            group.rotation.y = ry;
+            const parts = [];
+            for (let i = 0; i < 4; i++) parts.push({ w: 1.2, h: 0.06, d: 0.16, x: 0, y: 0.14, z: -0.45 + i * 0.3 });
+            for (let i = 0; i < 3; i++) parts.push({ w: 0.14, h: 0.12, d: 1.2, x: -0.5 + i * 0.5, y: 0.06, z: 0 });
+            const base = this._staticParts(parts, this.MATS.crate, 'wood');
+            group.add(base);
+            // loose planks leaning on the stack
+            for (let i = 0; i < 3; i++) {
+                const plank = new THREE.Mesh(plankGeometry(1.5, 0.05, 0.2, i * 7), this.MATS.crate);
+                plank.position.set(-0.35 + i * 0.34, 0.36, 0.75);
+                plank.rotation.set(-0.42, (rand() - 0.5) * 0.3, (rand() - 0.5) * 0.2);
+                group.add(plank);
+            }
+            this.scene.add(group);
+            this._owned.push(group);
+            this.colliders.push(makeAABB(x, z, 0.75, 0.75, 0, 0.4));
+        }
+
+        // --- rubble piles at wall feet ---------------------------------
+        const rubbleGeo = rockGeometry(0.4, 1, 63);
+        const rubble = [];
+        for (let i = 0; i < 70; i++) {
+            const a = rand() * Math.PI * 2;
+            const r = 26 + rand() * 15;
+            const sc = 0.35 + rand() * 0.9;
+            rubble.push({
+                x: Math.cos(a) * r, y: sc * 0.16, z: Math.sin(a) * r,
+                ry: rand() * Math.PI, sx: sc, sy: sc * (0.4 + rand() * 0.4), sz: sc
+            });
+        }
+        this._instanced(rubbleGeo, this.MATS.wall, rubble, 'stone', false);
+
+        // --- sagging cables between structures --------------------------
+        const cableMat = new THREE.LineBasicMaterial({ color: 0x14161a, transparent: true, opacity: 0.85 });
+        const cableRuns = [
+            [[-8, 5.4, 1.4], [0, 3.6, 1.6], [8, 5.4, 1.4]],
+            [[11.9, 2.4, 3.9], [16, 1.9, 9.5], [22, 2.6, 14]],
+            [[-11, 3.6, -27], [-11, 3.0, -21], [-11, 3.6, -15]]
+        ];
+        for (const run of cableRuns) {
+            const pts = [];
+            for (let i = 0; i <= 12; i++) {
+                const t = i / 12;
+                const p = new THREE.Vector3();
+                const a = new THREE.Vector3(...run[0]);
+                const b = new THREE.Vector3(...run[1]);
+                const c = new THREE.Vector3(...run[2]);
+                p.copy(a).multiplyScalar((1 - t) * (1 - t))
+                    .addScaledVector(b, 2 * (1 - t) * t)
+                    .addScaledVector(c, t * t);
+                pts.push(p);
+            }
+            const geo = new THREE.BufferGeometry().setFromPoints(pts);
+            const line = new THREE.Line(geo, cableMat);
+            this.scene.add(line);
+            this._owned.push(line);
+        }
+
+        // --- dead acacia trees at the edges ----------------------------
+        for (const [x, z, sc] of [[-38.5, -20, 1.15], [37.5, 24, 0.95], [-36, 30.5, 0.85]]) {
+            this._buildDeadTree(x, z, sc, rand);
+        }
+    },
+
+    _buildDeadTree(x, z, scale, rand) {
+        const parts = [];
+        const trunkH = 3.4 * scale;
+        parts.push({ cyl: { r: 0.17 * scale, h: trunkH, seg: 7 }, x: 0, y: trunkH / 2, z: 0, rz: 0.04 });
+        const branches = 5;
+        for (let i = 0; i < branches; i++) {
+            const a = (i / branches) * Math.PI * 2 + rand();
+            const len = (1.6 + rand() * 1.2) * scale;
+            const tilt = 0.55 + rand() * 0.5;
+            const bx = Math.cos(a) * len * 0.42;
+            const bz = Math.sin(a) * len * 0.42;
+            parts.push({
+                cyl: { r: 0.075 * scale, h: len, seg: 5 },
+                x: bx, y: trunkH * 0.88 + len * 0.34, z: bz,
+                rz: Math.cos(a) * tilt, rx: -Math.sin(a) * tilt
+            });
+            // twigs
+            for (let t = 0; t < 2; t++) {
+                parts.push({
+                    cyl: { r: 0.035 * scale, h: len * 0.5, seg: 4 },
+                    x: bx * 1.7, y: trunkH * 0.9 + len * 0.8 + t * 0.2, z: bz * 1.7,
+                    rz: Math.cos(a) * (tilt + 0.4), rx: -Math.sin(a) * (tilt + 0.3)
+                });
+            }
+        }
+        const mesh = this._staticParts(parts, this.MATS.rebar, 'metal');
+        mesh.position.set(x, 0, z);
+        this.colliders.push(makeAABB(x, z, 0.3, 0.3, 0, trunkH));
+    },
+
     _buildDetail() {
         this._buildSandbagEmplacements();
         this._buildWatchtower(-25, -25);
@@ -979,6 +1541,8 @@ export const World = {
         this._buildWreck(13, 28, 0.34);
         this._buildWreck(-27, 12, -1.2);
         this._buildGroundDetail();
+        this._buildContactAO();
+        this._buildSetDressing();
         this._decorateContainers();
         this._decorateCornerTowers();
     },
@@ -993,7 +1557,7 @@ export const World = {
             { x: -25, z: -18.5, ry: 1.15, len: 7 },
             { x: 27.5, z: -14, ry: -1.05, len: 7 }
         ];
-        const bagGeo = new THREE.SphereGeometry(0.42, 8, 6);
+        const bagGeo = sandbagGeometry(0.42, 11);
         const transforms = [];
         for (const run of runs) {
             const courses = 3;
@@ -1086,7 +1650,7 @@ export const World = {
             bags.push({ x: x + t, y: h + 0.28, z: z + half + 0.35, ry: 0, sx: 1.15, sy: 0.6, sz: 0.85 });
             if (i < 12) bags.push({ x: x + half + 0.35, y: h + 0.28, z: z + (i / 11 - 0.5) * (half * 2), ry: Math.PI / 2, sx: 1.15, sy: 0.6, sz: 0.85 });
         }
-        this._instanced(new THREE.SphereGeometry(0.42, 8, 6), this.MATS.sandbag, bags, 'sand');
+        this._instanced(sandbagGeometry(0.42, 17), this.MATS.sandbagArt || this.MATS.sandbag, bags, 'sand');
 
         const lampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.14, 0.3, 8), this.MATS.gunmetal);
         lampBase.position.set(x + 0.9, h + 0.95, z - 1.0);
@@ -1138,7 +1702,7 @@ export const World = {
         for (let i = 0; i < 10; i++) {
             bags.push({ x: x - 3.2 + i * 0.72, y: hLow + 0.28, z: z - 3.2, ry: 0, sx: 1.12, sy: 0.6, sz: 0.85 });
         }
-        this._instanced(new THREE.SphereGeometry(0.42, 8, 6), this.MATS.sandbag, bags, 'sand');
+        this._instanced(sandbagGeometry(0.42, 17), this.MATS.sandbagArt || this.MATS.sandbag, bags, 'sand');
         this.contactBlob(x, z, 4.4, 0.4);
     },
 
@@ -1302,7 +1866,7 @@ export const World = {
 
         // rubble piles around the perimeter
         const rubble = [];
-        const rockGeo = new THREE.IcosahedronGeometry(0.26, 0);
+        const rockGeo = rockGeometry(0.34, 1, 41);
         for (let i = 0; i < 70; i++) {
             const a = Math.random() * Math.PI * 2;
             const r = 14 + Math.random() * 27;
@@ -1440,6 +2004,37 @@ export const World = {
     _decorateCornerTowers() {
         const corners = [[-33, -33], [33, -33], [-33, 33], [33, 33]];
         for (const [x, z] of corners) {
+            // --- facade: window slits, steel door, pilasters, drainpipe ---
+            const facade = [];
+            const plasterBits = [];
+            for (let i = -1; i <= 1; i++) {
+                // window slits on the inner faces (local -z and +x)
+                facade.push({ w: 0.9, h: 0.32, d: 0.14, x: i * 1.9, y: 4.4, z: -3.53 });
+                facade.push({ w: 0.14, h: 0.32, d: 0.9, x: 3.53, y: 4.4, z: i * 1.9 });
+                facade.push({ w: 0.9, h: 0.14, d: 0.1, x: i * 1.9, y: 4.15, z: -3.6 });
+            }
+            // steel door + frame
+            facade.push({ w: 1.7, h: 2.4, d: 0.12, x: 0, y: 1.2, z: -3.54 });
+            facade.push({ w: 2.0, h: 0.16, d: 0.2, x: 0, y: 2.46, z: -3.56 });
+            // pilasters at the corners
+            for (const sx of [-1, 1]) {
+                facade.push({ w: 0.5, h: 6.4, d: 0.5, x: sx * 3.35, y: 3.2, z: -3.35 });
+                facade.push({ w: 0.5, h: 6.4, d: 0.5, x: 3.35, y: 3.2, z: sx * 3.35 });
+            }
+            // drainpipe
+            facade.push({ cyl: { r: 0.11, h: 6.2, seg: 8 }, x: -3.56, y: 3.1, z: -3.2 });
+            facade.push({ cyl: { r: 0.16, h: 0.2, seg: 8 }, x: -3.56, y: 0.3, z: -3.2 });
+            // weathering patches
+            plasterBits.push({ w: 2.2, h: 1.6, d: 0.06, x: -1.6, y: 2.1, z: -3.57 });
+            plasterBits.push({ w: 0.06, h: 1.4, d: 2.0, x: 3.57, y: 3.0, z: 1.4 });
+
+            const fac = this._staticParts(facade, this.MATS.gunmetal, 'metal');
+            fac.position.set(x, 0, z);
+            fac.rotation.y = z > 0 ? 0 : Math.PI;
+            const pla = this._staticParts(plasterBits, this.MATS.plaster, 'stone');
+            pla.position.set(x, 0, z);
+            pla.rotation.y = z > 0 ? 0 : Math.PI;
+
             const parts = [];
             // roof slab + railing
             parts.push({ w: 7.4, h: 0.22, d: 7.4, x: 0, y: 6.6, z: 0 });

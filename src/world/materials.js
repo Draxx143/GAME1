@@ -6,6 +6,7 @@
 
 import * as THREE from 'three';
 import { disposeTexture } from '../core/utils.js';
+import { normalMapFromCanvas, foliageTexture } from './geo.js';
 
 const TEX_SIZE = 512;
 const MAX_ANISO = 8;
@@ -37,9 +38,17 @@ function createPBRSet(drawFn, repeatX = 1, repeatY = 1) {
     const cRgh = document.createElement('canvas');
     cRgh.width = cRgh.height = TEX_SIZE;
     drawFn(cCol.getContext('2d'), cBmp.getContext('2d'), cRgh.getContext('2d'));
+    // Real tangent-space normal map derived from the height canvas.
+    const normal = normalMapFromCanvas(cBmp, 1.7);
+    normal.wrapS = THREE.RepeatWrapping;
+    normal.wrapT = THREE.RepeatWrapping;
+    normal.repeat.set(repeatX, repeatY);
+    normal.anisotropy = anisoLevel;
+    normal.needsUpdate = true;
+
     return {
         map: prep(cCol, repeatX, repeatY, true),
-        bumpMap: prep(cBmp, repeatX, repeatY, false),
+        normalMap: normal,
         roughnessMap: prep(cRgh, repeatX, repeatY, false)
     };
 }
@@ -91,7 +100,9 @@ export function buildMaterials(renderer) {
         c.strokeStyle = 'rgba(75,55,35,0.45)'; c.lineWidth = 2;
         c.beginPath(); c.moveTo(110, 90); c.lineTo(145, 160); c.lineTo(130, 220); c.stroke();
     });
-    MATS.wall = new THREE.MeshStandardMaterial({ ...wall, bumpScale: 0.04, roughness: 0.9 });
+    MATS.wall = new THREE.MeshStandardMaterial({
+        ...wall, normalScale: new THREE.Vector2(0.85, 0.85), roughness: 0.92, envMapIntensity: 0.7
+    });
 
     /* 2. Desert plaza tiles + reflective puddles -------------------- */
     const ground = createPBRSet((c, b, r) => {
@@ -117,7 +128,9 @@ export function buildMaterials(renderer) {
         pc.addColorStop(0, 'rgba(80,70,55,0.25)'); pc.addColorStop(1, 'rgba(80,70,55,0)');
         c.fillStyle = pc; c.beginPath(); c.arc(256, 256, 75, 0, Math.PI * 2); c.fill();
     }, 14, 14);
-    MATS.ground = new THREE.MeshStandardMaterial({ ...ground, bumpScale: 0.03, roughness: 0.85, metalness: 0.08 });
+    MATS.ground = new THREE.MeshStandardMaterial({
+        ...ground, normalScale: new THREE.Vector2(0.75, 0.75), roughness: 0.88, metalness: 0.06, envMapIntensity: 0.65
+    });
 
     /* 3. Corrugated shipping containers ---------------------------- */
     const makeContainer = (hex, label) => {
@@ -137,7 +150,9 @@ export function buildMaterials(renderer) {
             c.fillStyle = 'rgba(255,255,255,0.65)'; c.font = 'bold 42px monospace';
             c.fillText(label, 40, 110);
         });
-        return new THREE.MeshStandardMaterial({ ...s, bumpScale: 0.08, roughness: 0.58, metalness: 0.45 });
+        return new THREE.MeshStandardMaterial({
+            ...s, normalScale: new THREE.Vector2(1.0, 1.0), roughness: 0.58, metalness: 0.45, envMapIntensity: 1.15
+        });
     };
     MATS.contRed = makeContainer('#8c2323', 'SZ-04');
     MATS.contBlue = makeContainer('#1e3a5f', 'OPS-9');
@@ -157,7 +172,9 @@ export function buildMaterials(renderer) {
         c.fillStyle = '#27272a';
         [[0, 0], [442, 0], [0, 442], [442, 442]].forEach(([x, y]) => c.fillRect(x, y, 70, 70));
     });
-    MATS.crate = new THREE.MeshStandardMaterial({ ...crate, bumpScale: 0.06, roughness: 0.82 });
+    MATS.crate = new THREE.MeshStandardMaterial({
+        ...crate, normalScale: new THREE.Vector2(0.9, 0.9), roughness: 0.84, envMapIntensity: 0.7
+    });
 
     /* 5. Weapon & character materials ------------------------------ */
     MATS.gunmetal = new THREE.MeshStandardMaterial({ color: 0x2b303a, metalness: 0.82, roughness: 0.32 });
@@ -261,6 +278,79 @@ export function buildMaterials(renderer) {
     MATS.lampCool = new THREE.MeshStandardMaterial({ color: 0xd6f2ff, emissive: 0x7dd3fc, emissiveIntensity: 2.4, roughness: 0.4 });
     MATS.cable = new THREE.MeshStandardMaterial({ color: 0x11161c, roughness: 0.8, metalness: 0.3 });
     MATS.paintStripe = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.7, metalness: 0.1 });
+
+    /* 9. Art-pass materials: vegetation, rubble, cloth, glass ---------- */
+    const sand = createPBRSet((c, b, r) => {
+        c.fillStyle = '#c2a279'; c.fillRect(0, 0, 512, 512);
+        b.fillStyle = '#808080'; b.fillRect(0, 0, 512, 512);
+        r.fillStyle = '#eaeaea'; r.fillRect(0, 0, 512, 512);
+        // wind ripples
+        for (let y = 0; y < 512; y += 10) {
+            const off = Math.sin(y * 0.12) * 14;
+            c.strokeStyle = 'rgba(255,246,225,0.10)';
+            c.lineWidth = 3;
+            c.beginPath();
+            for (let x = 0; x <= 512; x += 16) c.lineTo(x, y + Math.sin(x * 0.04 + y) * 3 + off * 0.06);
+            c.stroke();
+            b.strokeStyle = 'rgba(190,190,190,0.5)';
+            b.lineWidth = 2;
+            b.beginPath();
+            for (let x = 0; x <= 512; x += 16) b.lineTo(x, y + Math.sin(x * 0.04 + y) * 3);
+            b.stroke();
+        }
+        for (let i = 0; i < 9000; i++) {
+            c.fillStyle = Math.random() > 0.5 ? 'rgba(255,248,232,0.16)' : 'rgba(120,92,58,0.14)';
+            c.fillRect(Math.random() * 512, Math.random() * 512, 2, 2);
+            b.fillStyle = Math.random() > 0.5 ? '#b0b0b0' : '#565656';
+            b.fillRect(Math.random() * 512, Math.random() * 512, 2, 2);
+        }
+    }, 22, 22);
+    MATS.sand = new THREE.MeshStandardMaterial({
+        ...sand, normalScale: new THREE.Vector2(0.9, 0.9), roughness: 0.95, envMapIntensity: 0.5
+    });
+
+    const plaster = createPBRSet((c, b, r) => {
+        c.fillStyle = '#a89c86'; c.fillRect(0, 0, 512, 512);
+        b.fillStyle = '#808080'; b.fillRect(0, 0, 512, 512);
+        r.fillStyle = '#d0d0d0'; r.fillRect(0, 0, 512, 512);
+        for (let i = 0; i < 220; i++) {
+            // peeling patches revealing brick below
+            const x = Math.random() * 512;
+            const y = Math.random() * 512;
+            const w = 8 + Math.random() * 40;
+            const h = 6 + Math.random() * 30;
+            c.fillStyle = 'rgba(112,84,62,0.55)';
+            c.fillRect(x, y, w, h);
+            b.fillStyle = '#3a3a3a';
+            b.fillRect(x, y, w, h);
+        }
+        for (let y = 0; y < 512; y += 26) {
+            c.strokeStyle = 'rgba(80,60,44,0.22)';
+            c.lineWidth = 2;
+            c.beginPath(); c.moveTo(0, y); c.lineTo(512, y); c.stroke();
+        }
+        for (let i = 0; i < 5000; i++) {
+            c.fillStyle = Math.random() > 0.5 ? 'rgba(255,250,240,0.08)' : 'rgba(70,56,40,0.1)';
+            c.fillRect(Math.random() * 512, Math.random() * 512, 3, 3);
+        }
+    }, 2, 2);
+    MATS.plaster = new THREE.MeshStandardMaterial({
+        ...plaster, normalScale: new THREE.Vector2(1.0, 1.0), roughness: 0.95, envMapIntensity: 0.5
+    });
+
+    MATS.sandbagArt = new THREE.MeshStandardMaterial({ color: 0xb59a72, roughness: 0.97, envMapIntensity: 0.5 });
+    MATS.dryGrass = new THREE.MeshStandardMaterial({
+        map: foliageTexture('#8d9058'), alphaTest: 0.42, side: THREE.DoubleSide,
+        roughness: 0.95, color: 0xc9c79a, transparent: false
+    });
+    MATS.shrub = new THREE.MeshStandardMaterial({ color: 0x5c6538, roughness: 0.95, flatShading: true });
+    MATS.rebar = new THREE.MeshStandardMaterial({ color: 0x6b4a34, metalness: 0.55, roughness: 0.8 });
+    MATS.brick = new THREE.MeshStandardMaterial({ color: 0x9a6a4e, roughness: 0.95 });
+    MATS.clothTarp = new THREE.MeshStandardMaterial({ color: 0x6d6a4a, roughness: 0.98, side: THREE.DoubleSide });
+    MATS.puddle = new THREE.MeshStandardMaterial({
+        color: 0x2b3138, metalness: 0.9, roughness: 0.08, transparent: true, opacity: 0.55,
+        envMapIntensity: 1.6, depthWrite: false
+    });
 
     return MATS;
 }

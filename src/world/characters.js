@@ -15,6 +15,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { disposeTexture, disposeMaterial, disposeObject3D } from '../core/utils.js';
 import { MATS } from './materials.js';
+import { beveledBox } from './geo.js';
 
 /* ------------------------------------------------------------------ */
 /* Shared geometry cache                                              */
@@ -25,7 +26,9 @@ function box(w, h, d) {
     const key = `b${w.toFixed(3)}|${h.toFixed(3)}|${d.toFixed(3)}`;
     let g = GEO_CACHE.get(key);
     if (!g) {
-        g = new THREE.BoxGeometry(w, h, d);
+        // chamfered edges: soft highlights instead of razor-sharp toy boxes
+        const r = Math.min(0.026, Math.min(w, h, d) * 0.3);
+        g = beveledBox(w, h, d, r, 1);
         GEO_CACHE.set(key, g);
     }
     return g;
